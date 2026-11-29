@@ -104,3 +104,40 @@ test('a shared credential failure stops the batch before another allocation', as
   assert.equal(report.articles[0].code, 'AUTH_REQUIRED');
   assert.equal(f.calls.length, 0);
 });
+
+test('one failed ownership lookup covers both new titles while mapped articles still sync', async () => {
+  const f = fixture([['one', {}], ['two', {}], ['old', {}]]);
+  f.config.articles.old = { id: '123456789', published: true, enabled: true };
+  let lookups = 0;
+  f.editor.ownArticles = async () => {
+    lookups++;
+    throw Object.assign(new Error(), { code: 'AUTHOR_LIST_UNAVAILABLE', diagnostic: { phase: 'author.me', timedOut: true } });
+  };
+  const report = await f.run();
+  assert.equal(lookups, 1);
+  assert.deepEqual(report.articles.map(item => item.status), ['failed', 'failed', 'updated']);
+  assert.equal(report.articles[0].phase, 'author.me');
+  assert.deepEqual(f.calls.map(call => call.slice(0, 2)), [['refresh', 'old']]);
+  assert.deepEqual(f.checkpoints, []);
+});
+
+test('global access, identity and registry failures stop before any mapped article is written', async () => {
+  for (const code of ['AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'WEBSITE_RATE_LIMITED', 'REGISTRY_CONFLICT']) {
+    const f = fixture([['one', {}], ['old', {}]]);
+    f.config.articles.old = { id: '123456789', published: true, enabled: true };
+    f.editor.ownArticles = async () => { throw Object.assign(new Error(), { code }); };
+    const report = await f.run();
+    assert.equal(report.code, code);
+    assert.equal(report.articles[0].code, code);
+    assert.deepEqual(report.articles[1], { slug: 'old', status: 'skipped', code: 'BATCH_STOPPED', blockedBy: code });
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.checkpoints, []);
+  }
+});
+
+test('two pending articles with the same rendered title never allocate', async () => {
+  const f = fixture([['one', { title: 'same' }], ['two', { title: 'same' }]]);
+  assert.deepEqual((await f.run()).articles.map(item => item.code), ['UNMAPPED_EXISTING_ARTICLE', 'UNMAPPED_EXISTING_ARTICLE']);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.checkpoints, []);
+});

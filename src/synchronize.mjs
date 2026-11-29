@@ -7,13 +7,18 @@ export async function synchronize({ config, registry, store, articles, items, mo
   const pending = items.filter(item => !initial.articles[item.prepared.slug].published);
   const outcomes = new Map();
   const createdHtml = new Map();
-  const stopsBatch = code => /^REGISTRY_/.test(code ?? '') || ['AUTH_REQUIRED', 'AUTH_STATE_INVALID', 'AUTHOR_MISMATCH', 'WEBSITE_RATE_LIMITED', 'ARTICLE_ACCESS_RESTRICTED'].includes(code);
   const prepare = slug => renderArticle(articles.get(slug), effectiveConfig(config, registry, articles), articles, { allowNew: true, allowPendingLinks: true });
   const record = (slug, result) => {
     const entry = { slug, ...result };
     outcomes.set(slug, entry);
     const index = report.articles.findIndex(item => item.slug === slug);
     if (index < 0) report.articles.push(entry); else report.articles[index] = entry;
+  };
+  const stopsBatch = code => {
+    if (!/^REGISTRY_/.test(code ?? '') && !['AUTH_REQUIRED', 'AUTH_STATE_INVALID', 'AUTHOR_MISMATCH', 'WEBSITE_RATE_LIMITED', 'ARTICLE_ACCESS_RESTRICTED', 'BROWSER_CLOSE_FAILED'].includes(code)) return false;
+    report.code = code;
+    for (const { prepared } of items) if (!outcomes.has(prepared.slug)) record(prepared.slug, { status: 'skipped', code: 'BATCH_STOPPED', blockedBy: code });
+    return true;
   };
   const persistImages = async (slug, assets) => {
     await saveCache();
@@ -33,7 +38,7 @@ export async function synchronize({ config, registry, store, articles, items, mo
   };
   cache.references ??= {};
   for (const entry of Object.values(registry.articles)) for (const [hash, reference] of Object.entries(entry.images ?? {})) if (/^[a-f0-9]{64}$/.test(hash) && validImageReference(reference)) cache.references[hash] = reference;
-  let owned;
+  let ownershipLookup;
   for (const item of pending) {
     const slug = item.prepared.slug;
     try {
@@ -41,7 +46,11 @@ export async function synchronize({ config, registry, store, articles, items, mo
       let prepared = prepare(slug);
       let entry = registry.articles[slug];
       if (entry?.stage === 'allocating') fail('CREATE_OUTCOME_UNKNOWN', 'An earlier allocation has no confirmed ID; reconcile it before creating anything.');
-      owned ??= await editor.ownArticles(config.authorUrlToken);
+      // Share the rejection too. A stalled author page costs one deadline per
+      // batch, and an incomplete list can never authorize a draft allocation.
+      ownershipLookup ??= editor.ownArticles(config.authorUrlToken);
+      const owned = await ownershipLookup;
+      if (items.some(other => other !== item && other.prepared.title === prepared.title)) fail('UNMAPPED_EXISTING_ARTICLE', 'Multiple selected articles have the same title.');
       if (owned.some(article => article.title === prepared.title && article.id !== entry?.id)) fail('UNMAPPED_EXISTING_ARTICLE', 'An existing article has this title; bind its ID before proceeding.');
       if (!entry?.id && mode === 'verify') { record(slug, { status: 'new_article', title: prepared.title, sourceHash: prepared.sourceHash }); continue; }
       if (!entry?.id) {
@@ -65,7 +74,7 @@ export async function synchronize({ config, registry, store, articles, items, mo
         await markPublished(prepared); createdHtml.set(slug, prepared.html);
       }
     } catch (error) {
-      record(slug, { ...outcomes.get(slug), status: 'failed', code: error.code ?? 'NEW_ARTICLE_FAILED', id: registry.articles[slug]?.id });
+      record(slug, { ...outcomes.get(slug), status: 'failed', code: error.code ?? 'NEW_ARTICLE_FAILED', id: registry.articles[slug]?.id, ...error.diagnostic });
       if (stopsBatch(error.code)) return;
     }
   }

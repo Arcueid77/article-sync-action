@@ -110,7 +110,8 @@ npm run sync -- --mode verify --source-root /path/to/content-repo --state-file /
 
 输入详见 [action.yml](action.yml)：`mode`、`article`（默认 `all`）、`source-root`、`config`、`expected-sha`、`zhihu-storage-state`、`github-token`、`upload-artifacts`。目录可含空格，输入通过环境变量和参数数组传递。
 
-输出 `report` 是 JSON 报告路径，`output-directory` 包含预览及核验快照。默认上传保留 14 天的 Artifact；内容可能包含待发布文章，可将 `upload-artifacts` 设为 `false`。登录态不进入 Artifact，并在结束时删除临时会话文件。
+输出 `report` 是 JSON 报告路径，`output-directory` 包含预览及核验快照。默认上传保留 14 天的 Artifact。内容可能包含待发布文章，可将 `upload-artifacts` 设为 `false`。Action 仅在内存中读取专用登录态。
+作者列表检查失败时，文章目录的 `failure.json` 和根目录的 `report.json` 记录失败阶段、耗时和已取得的 HTTP 状态码。遇到 `AUTH_REQUIRED`，请手动确认知乎账号和作者主页，再用单篇 `verify` 验证会话。
 
 状态写入内容仓库独立分支的 `article-sync-state.json`，使用文件 SHA 防止并发覆盖。新建顺序为 `allocating → draft → publishing → published`。务必保留工作流级串行 `concurrency`，不要把状态分支纳入博客部署触发范围。
 
