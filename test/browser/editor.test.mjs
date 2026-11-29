@@ -46,6 +46,7 @@ async function fixture(options = {}) {
     if (request.url === '/upload') { state.uploads++; response.end('{}'); return; }
     if (request.url === '/statement') { for await (const _chunk of request) { /* Publication-form choices are not saved in the draft. */ } response.end('{}'); return; }
     if (request.url === '/column') { state.columns = ['c_12345']; response.end('{}'); return; }
+    if (/^\/people\/[\w-]+\/posts$/.test(request.url)) { response.end('<!doctype html><title>Profile</title>'); return; }
     if (request.url === '/api/v4/me') { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ url_token: state.author })); return; }
     if (request.url.startsWith('/api/v4/members/')) { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ data: [], paging: { is_end: true } })); return; }
     if (request.url === '/api/articles/drafts') { let text = ''; for await (const chunk of request) text += chunk; state.title = JSON.parse(text).title; state.allocations++; response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ id })); return; }

@@ -45,35 +45,24 @@ export async function runAction(env = process.env) {
   assertTrustedEvent(env, event, inputs.mode);
   const directory = await fs.mkdtemp(path.join(env.RUNNER_TEMP || os.tmpdir(), 'article-sync-'));
   const output = path.join(directory, 'output');
-  const stateFile = path.join(directory, 'private', 'state.json');
   if (env.GITHUB_OUTPUT) await fs.appendFile(env.GITHUB_OUTPUT, `output-directory=${output}\nreport=${path.join(output, 'report.json')}\n`);
-  try {
-    if (inputs.mode !== 'plan' && !await isLatestDeployment(env, event)) {
-      await fs.mkdir(output, { recursive: true });
-      await fs.writeFile(path.join(output, 'report.json'), JSON.stringify({ version: 1, status: 'skipped', code: 'STALE_DEPLOYMENT', articles: [] }, null, 2) + '\n');
-      console.log('A newer deployment succeeded during setup; the old source was skipped.');
-      return 0;
-    }
-    if (inputs.mode !== 'plan') {
-      if (!env.ZHIHU_STORAGE_STATE) fail('AUTH_REQUIRED', 'ZHIHU_STORAGE_STATE is required for verify and apply.');
-      await fs.mkdir(path.dirname(stateFile), { mode: 0o700 });
-      await fs.writeFile(stateFile, env.ZHIHU_STORAGE_STATE, { mode: 0o600 });
-    }
-    const args = [fileURLToPath(new URL('./cli.mjs', import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
-    if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
-    if (inputs.mode !== 'plan') args.push('--state-file', stateFile);
-    const childEnv = { ...env };
-    delete childEnv.ZHIHU_STORAGE_STATE;
-    // plan must never use an inherited publication token or session.
-    if (inputs.mode === 'plan') { delete childEnv.GITHUB_TOKEN; delete childEnv.ZHIHU_STORAGE_STATE_FILE; }
-    return await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, args, { env: childEnv, stdio: 'inherit', shell: false });
-      child.on('error', reject);
-      child.on('exit', code => resolve(code ?? 1));
-    });
-  } finally {
-    await fs.rm(stateFile, { force: true });
+  if (inputs.mode !== 'plan' && !await isLatestDeployment(env, event)) {
+    await fs.mkdir(output, { recursive: true });
+    await fs.writeFile(path.join(output, 'report.json'), JSON.stringify({ version: 1, status: 'skipped', code: 'STALE_DEPLOYMENT', articles: [] }, null, 2) + '\n');
+    console.log('A newer deployment succeeded during setup; the old source was skipped.');
+    return 0;
   }
+  const args = [fileURLToPath(new URL('./cli.mjs', import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
+  if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
+  const childEnv = { ...env };
+  delete childEnv.ZHIHU_STORAGE_STATE_FILE;
+  // plan must never use an inherited publication token or session.
+  if (inputs.mode === 'plan') { delete childEnv.GITHUB_TOKEN; delete childEnv.ZHIHU_STORAGE_STATE; }
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { env: childEnv, stdio: 'inherit', shell: false });
+    child.on('error', reject);
+    child.on('exit', code => resolve(code ?? 1));
+  });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
