@@ -44,11 +44,26 @@ export async function readStorageState(file, serialized) {
   return state;
 }
 
-export async function launchSession(stateFile, { headed = false, serialized } = {}) {
+export async function launchSession(stateFile, { headed = false, serialized, readOnly = false } = {}) {
   const storageState = await readStorageState(stateFile, serialized);
   const browser = await chromium.launch({ headless: !headed, timeout: 30_000 });
   try {
-    const context = await withTimeout(browser.newContext({ storageState, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 1000 } }), 15_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.open');
+    const context = await withTimeout(browser.newContext({
+      storageState,
+      locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
+      viewport: { width: 1440, height: 1000 },
+      ...(readOnly && { serviceWorkers: 'block' }),
+    }), 15_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.open');
+    if (readOnly) {
+      // The editor can autosave during page load, without any input from us.
+      const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
+      const routeReadsOnly = context.route(/^https?:\/\//, route => {
+        if (readMethods.has(route.request().method())) return route.fallback();
+        return route.abort('blockedbyclient');
+      });
+      await withTimeout(routeReadsOnly, 5_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.read-only');
+    }
     context.setDefaultTimeout(15_000);
     return { browser, context };
   } catch (error) {

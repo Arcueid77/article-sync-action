@@ -84,7 +84,11 @@ try {
     if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Zhihu session is required.');
     const start = performance.now();
     logStage({ phase: 'browser.launch', event: 'start' });
-    session = await withTimeout(launchSession(stateFile, { headed: values.headed, serialized: stateFile ? undefined : serialized }), 40_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.launch');
+    session = await withTimeout(launchSession(stateFile, {
+      headed: values.headed,
+      serialized: stateFile ? undefined : serialized,
+      readOnly: values.mode === 'verify',
+    }), 40_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.launch');
     logStage({ phase: 'browser.launch', event: 'end', elapsedMs: Math.round(performance.now() - start) });
     const editor = new ZhihuEditor(session.context);
     const cache = await readImageCache(cacheFile);
