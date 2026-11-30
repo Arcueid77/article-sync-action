@@ -173,6 +173,49 @@ export function compareBilibiliArticle(expected, actual) {
   return { ok: Object.values(checks).every(Boolean), checks };
 }
 
+export function comparePublishedBilibiliArticle(expected, actual) {
+  if (!publicBilibiliUrl(actual.publicUrl) || !new URL(actual.publicUrl).pathname.startsWith('/opus/')) return compareBilibiliArticle(expected, actual);
+  const opusId = new URL(actual.publicUrl).pathname.split('/')[2];
+  const source = load(expected.html, null, false);
+  const page = load(actual.html, null, false);
+  const httpUrl = value => {
+    try {
+      const url = new URL(value);
+      return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+    } catch { return null; }
+  };
+  page('.code-block-container.opus-para-code').each((_, element) => {
+    const code = page(element).find('pre.code-block-code');
+    if (code.length === 1) page(element).replaceWith(code);
+  });
+  page('a.opus-text-rich-hl.link[href]').each((_, element) => {
+    let url;
+    try { url = new URL(page(element).attr('href'), actual.publicUrl); } catch { return; }
+    const redirect = url.searchParams.getAll('redirect_url');
+    if (url.origin === 'https://www.bilibili.com' && url.pathname === '/york/link-middle-page' && url.searchParams.get('rid') === opusId && redirect.length === 1 && httpUrl(redirect[0])) {
+      page(element).attr('href', redirect[0]);
+    }
+  });
+  const wanted = source('a[href]').toArray().map(element => ({ element, url: httpUrl(source(element).attr('href')) }));
+  const destinations = new Set(wanted.map(link => link.url).filter(Boolean));
+  const shown = page('a[href],span[style="background:;color:;"]').toArray().flatMap(element => {
+    const item = page(element);
+    if (item.is('a')) return [{ element, url: httpUrl(item.attr('href')) }];
+    const text = item.text().trim(), url = httpUrl(text);
+    return item.children().length === 0 && destinations.has(url) ? [{ element, url, text }] : [];
+  });
+  const plainLinks = [];
+  if (wanted.length === shown.length && wanted.every((link, i) => link.url && link.url === shown[i].url)) {
+    shown.forEach((link, i) => {
+      if (link.text === undefined) return;
+      source(wanted[i].element).text(link.text);
+      page(link.element).replaceWith(page('<a>').attr('href', link.url).text(link.text));
+      plainLinks.push(link.url);
+    });
+  }
+  return { ...compareBilibiliArticle({ ...expected, html: source.html() }, { ...actual, html: page.html() }), plainLinks };
+}
+
 export function normalizeBilibiliHtml(html) {
   const $ = load(html, null, false);
   $('.eva3-code-block-line-number,svg.eva3-link-icon').remove();
@@ -181,7 +224,7 @@ export function normalizeBilibiliHtml(html) {
   $('img.ProseMirror-separator').filter((_, image) => !$(image).attr('src')).remove();
   $('span[style]').each((_, span) => {
     const style = $(span).attr('style');
-    if (/(?:^|;)\s*background(?:-color)?\s*:\s*(?:rgb\(\s*241\s*,\s*242\s*,\s*243\s*\)|#f1f2f3|linear-gradient\(\s*transparent\s+50%\s*,\s*var\(--Ga1\)\s+50%\s*\))\s*(?:;|$)/i.test(style)) $(span).replaceWith(`<code>${escapeHtml($(span).text())}</code>`);
+    if (/(?:^|;)\s*background(?:-color)?\s*:\s*(?:rgb\(\s*241\s*,\s*242\s*,\s*243\s*\)|#f1f2f3|linear-gradient\(\s*transparent\s+50%\s*,\s*var\(--Ga1(?:\s*,\s*#f1f2f3)?\)\s+50%\s*\))\s*(?:;|$)/i.test(style)) $(span).replaceWith(`<code>${escapeHtml($(span).text())}</code>`);
   });
   return $.html();
 }

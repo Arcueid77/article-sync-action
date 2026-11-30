@@ -23,8 +23,8 @@ const { values } = parseArgs({ options: {
   output: { type: 'string' }, cache: { type: 'string' }, 'state-file': { type: 'string' }, registry: { type: 'string' },
   'expected-sha': { type: 'string' }, headed: { type: 'boolean', default: false },
 } });
-if (!['plan', 'verify', 'draft', 'inspect', 'apply'].includes(values.mode) || values.article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(values.article)) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
-if (values.mode === 'inspect' && values.article === 'all') fail('ARGUMENT_INVALID', 'Inspect one explicitly selected article.');
+if (!['plan', 'verify', 'draft', 'inspect', 'apply', 'reconcile'].includes(values.mode) || values.article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(values.article)) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
+if (['inspect', 'reconcile'].includes(values.mode) && values.article === 'all') fail('ARGUMENT_INVALID', 'Select one explicit article for this mode.');
 const work = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-sync-'));
 const output = path.resolve(values.output ?? path.join(work, 'output'));
 const sourceRoot = path.resolve(values['source-root']);

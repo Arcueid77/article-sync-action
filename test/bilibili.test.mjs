@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { validateBilibiliConfig, emptyBilibiliRegistry, validateBilibiliRegistry, effectiveBilibiliConfig, renderBilibiliArticle, bilibiliImageUrl, bilibiliClipboardHtml, compareBilibiliArticle, normalizeBilibiliHtml } from '../src/bilibili.mjs';
+import { validateBilibiliConfig, emptyBilibiliRegistry, validateBilibiliRegistry, effectiveBilibiliConfig, renderBilibiliArticle, bilibiliImageUrl, bilibiliClipboardHtml, compareBilibiliArticle, comparePublishedBilibiliArticle, normalizeBilibiliHtml } from '../src/bilibili.mjs';
 import { synchronizeBilibili, bilibiliContentHash } from '../src/bilibili-sync.mjs';
 import { exactJson, allocatedId, bilibiliInventory, BilibiliEditor } from '../src/bilibili-browser.mjs';
 import { readStorageState } from '../src/browser.mjs';
@@ -128,14 +128,26 @@ test('draft reruns reuse one ID and do not publish', async () => {
   assert.equal(f.saved[0].articles.intro.stage, 'allocating'); assert.equal(f.inputs.report.articles[0].status, 'draft_saved');
 });
 
-test('pending review does not resubmit, and public-body readback confirms completion', async () => {
+test('pending review does not resubmit, and reconciliation records a confirmed public article', async () => {
   const f = await fixture('apply'); await synchronizeBilibili(f.inputs);
   assert.equal(f.inputs.registry.articles.intro.stage, 'review_pending'); assert.equal(f.state.submissions, 1);
   f.inputs.report.articles = []; await synchronizeBilibili(f.inputs); assert.equal(f.state.submissions, 1);
   f.state.published = { ...f.prepared, publicUrl: 'https://www.bilibili.com/read/cv42' };
+  f.inputs.mode = 'reconcile';
   f.inputs.report.articles = []; await synchronizeBilibili(f.inputs);
   assert.equal(f.inputs.registry.articles.intro.stage, 'published'); assert.equal(f.inputs.report.articles[0].status, 'already_current');
   assert.equal(f.state.submissions, 1); assert.equal(f.inputs.registry.articles.intro.renderHash, bilibiliContentHash(f.prepared));
+});
+
+test('public opus verification accounts for known controls and display-only external URLs', () => {
+  const expected = { title: '示例', html: '<p><code>INSTALL.md</code> <a href="https://github.com/owner/repo">仓库</a> <a href="https://blog.example/post">原文</a></p><pre><code>literal</code></pre>' };
+  const publicUrl = 'https://www.bilibili.com/opus/42';
+  const html = '<p><span style="background:linear-gradient(transparent 50%, var(--Ga1, #F1F2F3) 50%);color:;">INSTALL.md</span> <a class="opus-text-rich-hl link" href="https://www.bilibili.com/york/link-middle-page?rid=42&amp;redirect_url=https%3A%2F%2Fgithub.com%2Fowner%2Frepo">仓库</a> <span style="background:;color:;">https://blog.example/post</span></p><div class="code-block-container opus-para-code"><span>复制代码</span><pre class="code-block-code"><code>literal</code></pre></div>';
+  const compare = body => comparePublishedBilibiliArticle(expected, { title: '示例', publicUrl, html: body });
+  assert.equal(compare(html).ok, true);
+  assert.deepEqual(compare(html).plainLinks, ['https://blog.example/post']);
+  assert.equal(compare(html.replace('blog.example/post', 'blog.example/unrelated')).ok, false);
+  assert.equal(compare(html.replace('literal', 'different')).ok, false);
 });
 
 test('uncertain allocation and submit outcomes never create or submit twice', async () => {

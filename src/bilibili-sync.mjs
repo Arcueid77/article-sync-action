@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describeHtml, sha256, writeJson, fail } from './core.mjs';
 import { publicSourceUrl } from './source.mjs';
-import { effectiveBilibiliConfig, renderBilibiliArticle, materializeBilibiliImages, compareBilibiliArticle, bilibiliImageUrl, normalizeBilibiliHtml } from './bilibili.mjs';
+import { effectiveBilibiliConfig, renderBilibiliArticle, materializeBilibiliImages, compareBilibiliArticle, comparePublishedBilibiliArticle, bilibiliImageUrl, normalizeBilibiliHtml } from './bilibili.mjs';
 
 export function bilibiliContentHash(article) {
   const description = describeHtml(normalizeBilibiliHtml(article.html));
@@ -10,7 +10,7 @@ export function bilibiliContentHash(article) {
 }
 
 export async function synchronizeBilibili({ config, registry, store, articles, items, mode, editor, output, sourceCommit, report }) {
-  const readOnly = mode === 'verify' || mode === 'inspect';
+  const readOnly = ['verify', 'inspect', 'reconcile'].includes(mode);
   await editor.assertAuthor(config.authorMid);
   for (const item of items) {
     const slug = item.prepared.slug;
@@ -27,17 +27,19 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
       catch (error) { if (error.code !== 'ASSET_NOT_UPLOADED') throw error; }
       let published;
       if (entry && (entry.publicUrl || ['submitting', 'review_pending', 'published'].includes(entry.stage))) published = await editor.readPublished(entry, config.authorMid);
+      const publicValidation = published && expected ? comparePublishedBilibiliArticle(expected, published) : undefined;
       if (entry && ['submitting', 'review_pending'].includes(entry.stage)) {
-        if (!published || bilibiliContentHash(published) !== entry.renderHash) { report.articles.push({ slug, id: entry.id, status: 'review_pending' }); continue; }
-        if (!readOnly) { entry.stage = 'published'; entry.publicUrl = published.publicUrl; await store.save(registry); }
+        if (!publicValidation?.ok || bilibiliContentHash(expected) !== entry.renderHash) { report.articles.push({ slug, id: entry.id, status: 'review_pending', ...(publicValidation ? { validation: publicValidation } : {}) }); continue; }
+        if (!readOnly || mode === 'reconcile') { entry.stage = 'published'; entry.publicUrl = published.publicUrl; await store.save(registry); }
       }
-      if (published && expected && compareBilibiliArticle(expected, published).ok) {
+      if (publicValidation?.ok) {
         if (!readOnly) {
           registry.articles[slug] = { ...entry, stage: 'published', publicUrl: published.publicUrl, sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(expected), sourceCommit };
           await store.save(registry);
         }
-        report.articles.push({ slug, id: entry.id, status: 'already_current', publicUrl: published.publicUrl }); continue;
+        report.articles.push({ slug, id: entry.id, status: 'already_current', publicUrl: published.publicUrl, validation: publicValidation }); continue;
       }
+      if (mode === 'reconcile') fail('PUBLICATION_NOT_CONFIRMED', 'No matching public publication can be recorded.');
       if (readOnly) {
         if (!entry) { report.articles.push({ slug, status: 'new_article' }); continue; }
         const actual = published ?? await editor.readDraft(entry.id);

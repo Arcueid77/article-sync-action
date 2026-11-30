@@ -9,7 +9,7 @@ inputs:
     description: zhihu or bilibili. Zhihu remains the default.
     default: zhihu
   mode:
-    description: plan (offline preview), verify, apply (publish/update), or draft and inspect (Bilibili only).
+    description: plan (offline preview), verify, apply (publish/update), or draft, inspect and reconcile (Bilibili only).
     default: plan
   article:
     description: A Markdown filename slug, or all.
