@@ -21,6 +21,17 @@ test('Action removes its temporary session when source validation fails', async 
   assert.equal(JSON.parse(report).status, 'failed');
 });
 
+test('Bilibili Action does not write the online session to disk', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-action-'));
+  const outputFile = path.join(directory, 'outputs');
+  await fs.writeFile(path.join(directory, 'invalid.json'), '{}');
+  const code = await runAction({ ...process.env, GITHUB_ACTIONS: 'false', GITHUB_OUTPUT: outputFile, RUNNER_TEMP: directory, SYNC_PLATFORM: 'bilibili', SYNC_MODE: 'verify', SYNC_SOURCE_ROOT: directory, SYNC_CONFIG: 'invalid.json', BILIBILI_STORAGE_STATE: 'fixture-session' });
+  assert.equal(code, 1);
+  const output = (await fs.readFile(outputFile, 'utf8')).match(/^output-directory=(.+)$/m)[1];
+  await assert.rejects(fs.access(path.join(path.dirname(output), 'private')), { code: 'ENOENT' });
+  assert.ok(!(await fs.readFile(path.join(output, 'report.json'), 'utf8')).includes('fixture-session'));
+});
+
 test('Action defaults to offline plan and validates arguments before using credentials', () => {
   assert.equal(actionInputs({}).mode, 'plan');
   for (const values of [{ SYNC_MODE: 'publish-anything' }, { SYNC_ARTICLE: 'a; echo secret' }, { SYNC_EXPECTED_SHA: 'main' }, { SYNC_CONFIG: 'bad\npath' }]) assert.throws(() => actionInputs(values), { code: 'ARGUMENT_INVALID' });

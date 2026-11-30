@@ -42,7 +42,7 @@ npm run auth -- --platform bilibili --author YOUR_MID
 npm run auth -- --platform bilibili --author YOUR_MID --github-repo OWNER/CONTENT_REPO
 ```
 
-会话仅包含 `bilibili.com` 及其子域，默认存放在用户数据目录 `ArticleSyncAction/bilibili/private/storage-state.json`，不进入仓库。普通 Chrome profile 不会被读取。程序不自动输入密码、处理验证码或切换账号。
+会话仅包含 `bilibili.com` 及其子域。本地模式默认写入用户数据目录 `ArticleSyncAction/bilibili/private/storage-state.json`。指定 `--github-repo` 后，会话从内存写入该仓库的 Actions Secret，除非另行指定 `--output`，否则不保存本地文件。普通 Chrome profile 不会被读取。程序不自动输入密码、处理验证码或切换账号。
 
 本地调用：
 

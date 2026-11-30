@@ -12,6 +12,11 @@ import { validateBilibiliConfig, emptyBilibiliRegistry, validateBilibiliRegistry
 import { BilibiliEditor } from './bilibili-browser.mjs';
 import { synchronizeBilibili } from './bilibili-sync.mjs';
 
+const token = process.env.GITHUB_TOKEN;
+const serialized = process.env.BILIBILI_STORAGE_STATE;
+delete process.env.GITHUB_TOKEN;
+delete process.env.BILIBILI_STORAGE_STATE;
+
 const { values } = parseArgs({ options: {
   mode: { type: 'string', default: 'plan' }, article: { type: 'string', default: 'all' },
   'source-root': { type: 'string', default: process.cwd() }, config: { type: 'string', default: 'article-sync.json' },
@@ -37,7 +42,7 @@ try {
     if (dirty) fail('SOURCE_DIRTY', 'Commit the source, assets and configuration before modifying Bilibili drafts.');
   }
   const validation = { validate: validateBilibiliRegistry, empty: emptyBilibiliRegistry };
-  const store = values.mode !== 'plan' && process.env.GITHUB_TOKEN && process.env.GITHUB_REPOSITORY ? new GitHubRegistry(config, { ...validation, repository: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN }) : new FileRegistry(values.registry, config, validation);
+  const store = values.mode !== 'plan' && token && process.env.GITHUB_REPOSITORY ? new GitHubRegistry(config, { ...validation, repository: process.env.GITHUB_REPOSITORY, token }) : new FileRegistry(values.registry, config, validation);
   registry = await store.load();
   const effective = effectiveBilibiliConfig(config, registry, articles);
   const slugs = values.article === 'all' ? Object.keys(effective.articles).filter(slug => effective.articles[slug].enabled && articles.has(slug)) : [values.article];
@@ -61,8 +66,8 @@ try {
   if (values.mode === 'plan') report.articles.push(...items.map(({ prepared }) => ({ slug: prepared.slug, status: 'planned', id: prepared.id })));
   else {
     const stateFile = values['state-file'] ?? process.env.BILIBILI_STORAGE_STATE_FILE;
-    if (!stateFile) fail('AUTH_REQUIRED', 'A dedicated Bilibili state file is required.');
-    session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili' });
+    if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Bilibili storage state is required.');
+    session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili', serialized: serialized || undefined });
     await synchronizeBilibili({ config, registry, store, articles, items, mode: values.mode, editor: new BilibiliEditor(session.context), output, sourceCommit, report });
   }
   report.status = report.articles.some(article => article.status === 'failed') ? 'failed' : report.articles.some(article => article.status === 'different') ? 'different' : report.articles.some(article => ['review_pending', 'new_article'].includes(article.status)) ? 'pending' : 'success';

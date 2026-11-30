@@ -59,19 +59,21 @@ export async function runAction(env = process.env) {
     if (inputs.mode !== 'plan') {
       const secret = env[inputs.platform === 'bilibili' ? 'BILIBILI_STORAGE_STATE' : 'ZHIHU_STORAGE_STATE'];
       if (!secret) fail('AUTH_REQUIRED', 'The selected platform storage state is required for online modes.');
-      await fs.mkdir(path.dirname(stateFile), { mode: 0o700 });
-      await fs.writeFile(stateFile, secret, { mode: 0o600 });
+      if (inputs.platform === 'zhihu') {
+        await fs.mkdir(path.dirname(stateFile), { mode: 0o700 });
+        await fs.writeFile(stateFile, secret, { mode: 0o600 });
+      }
     }
     const args = [fileURLToPath(new URL(inputs.platform === 'bilibili' ? './bilibili-cli.mjs' : './cli.mjs', import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
     if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
-    if (inputs.mode !== 'plan') args.push('--state-file', stateFile);
+    if (inputs.mode !== 'plan' && inputs.platform === 'zhihu') args.push('--state-file', stateFile);
     const childEnv = { ...env };
     delete childEnv.ZHIHU_STORAGE_STATE;
-    delete childEnv.BILIBILI_STORAGE_STATE;
+    if (inputs.mode === 'plan' || inputs.platform !== 'bilibili') delete childEnv.BILIBILI_STORAGE_STATE;
     delete childEnv.ZHIHU_STORAGE_STATE_FILE;
     delete childEnv.BILIBILI_STORAGE_STATE_FILE;
     // plan must never use an inherited publication token or session.
-    if (inputs.mode === 'plan') { delete childEnv.GITHUB_TOKEN; delete childEnv.ZHIHU_STORAGE_STATE_FILE; }
+    if (inputs.mode === 'plan') delete childEnv.GITHUB_TOKEN;
     return await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, args, { env: childEnv, stdio: 'inherit', shell: false });
       child.on('error', reject);
