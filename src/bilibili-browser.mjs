@@ -104,12 +104,15 @@ export class BilibiliEditor {
     const matches = articles.filter(exact).map(item);
     const matchingDrafts = drafts.filter(exact).map(item);
     const covered = knownTitles.filter(title => articles.some(article => article.title === title)).length;
-    let draftValidation, previewCode;
+    let draftValidation, previewCode, publicationForm;
     if (!matches.length && matchingDrafts.length === 1 && matchingDrafts[0].id === entry.id) {
-      try { draftValidation = compareBilibiliArticle(expected, await this.readDraft(entry.id)); }
+      try {
+        draftValidation = compareBilibiliArticle(expected, await this.readDraft(entry.id));
+        if (draftValidation.ok) publicationForm = await this.inspectPublication(entry.id, expected);
+      }
       catch (error) { previewCode = error.code ?? 'SAVED_DRAFT_UNCONFIRMED'; }
     }
-    return { matches, matchingDrafts, publicInventory: { covered, expected: knownTitles.length }, ...(draftValidation ? { draftValidation } : {}), ...(previewCode ? { previewCode } : {}) };
+    return { matches, matchingDrafts, publicInventory: { covered, expected: knownTitles.length }, ...(draftValidation ? { draftValidation } : {}), ...(publicationForm ? { publicationForm } : {}), ...(previewCode ? { previewCode } : {}) };
   }
   async controls(page) {
     if (/passport\.bilibili\.com/.test(page.url())) fail('AUTH_REQUIRED', 'Bilibili redirected to login.');
@@ -245,13 +248,26 @@ export class BilibiliEditor {
       const before = { editor: await visibleLabels(controls.scope), outer: controls.modern ? await visibleLabels(controls.page) : {} };
       const trigger = controls.scope.getByText(/^(?:发布|提交文章|更新文章)$/, { exact: true }).filter({ visible: true });
       const candidateCount = await trigger.count();
-      if (candidateCount === 1) {
-        await trigger.click({ timeout: 5000 });
+      const buttonEnabled = candidateCount === 1 && await trigger.isEnabled();
+      let previewClickCompleted = false;
+      if (buttonEnabled) {
+        previewClickCompleted = await trigger.click({ timeout: 5000 }).then(() => true, () => false);
         await controls.page.waitForTimeout(1200);
       }
       const after = { editor: await visibleLabels(controls.scope), outer: controls.modern ? await visibleLabels(controls.page) : {} };
       const audience = controls.modern ? await publicationAudience(controls.scope) : [];
-      return { modern: controls.modern, validation, candidateCount, before, after, audience, blockedRequests: requests };
+      const feedback = await controls.scope.evaluate(() => {
+        const notices = [...document.querySelectorAll('[role="alert"], [role="dialog"], [class*="toast"], [class*="modal"], [class*="tooltip"], [class*="popover"]')]
+          .filter(element => element.getClientRects().length && getComputedStyle(element).visibility === 'visible')
+          .map(element => element.innerText ?? '').join('\n');
+        const patterns = [
+          ['PUBLISH_LIMIT', /(?:今日|每天|当日|每日|发布次数|投稿次数)[^。\n]{0,40}(?:上限|已用完|最多|限制)/],
+          ['RATE_LIMIT', /操作过于频繁|操作频繁|发布过于频繁|稍后再试/],
+          ['USER_VERIFICATION', /请完成验证|安全验证|需要验证|实名认证/],
+        ];
+        return patterns.filter(([, pattern]) => pattern.test(notices)).map(([code]) => code);
+      });
+      return { modern: controls.modern, validation, candidateCount, before, after, audience, buttonEnabled, previewClickCompleted, feedback, blockedRequests: requests };
     } finally {
       await controls.page.close();
       await this.context.unroute('**/*', block);
