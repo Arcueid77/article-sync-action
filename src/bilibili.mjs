@@ -145,6 +145,12 @@ export function materializeBilibiliImages(html, images) {
 
 export function bilibiliClipboardHtml(html) {
   const $ = load(html, null, false);
+  // The native paste handler treats Markdown filenames as .md domains.
+  // Keep their text split until the editor has applied the native gray mark.
+  $('span[style="background-color: rgb(241, 242, 243)"]').each((_, span) => {
+    const value = $(span).text();
+    if (/^[a-z0-9_-]+\.md$/i.test(value)) $(span).text(value.replace('.', '⋅'));
+  });
   $('img').each((_, image) => {
     const url = bilibiliImageUrl($(image).attr('src'));
     if (!url) fail('ASSET_NOT_UPLOADED', 'Native clipboard images require a verified Bilibili CDN URL.');

@@ -80,7 +80,7 @@ test('wrong account or duplicate source title stops before a draft can be alloca
 });
 
 async function modernFixture(t, options = {}) {
-  const state = { title: '原始标题', html: '<p>原始正文</p>', saves: 0, uploads: 0, externalImports: 0 };
+  const state = { title: '原始标题', html: '<p>原始正文</p>', saves: 0, uploads: 0, externalImports: 0, submits: 0 };
   const browser = await chromium.launch();
   const context = await browser.newContext();
   t.after(() => browser.close());
@@ -96,15 +96,23 @@ async function modernFixture(t, options = {}) {
     }
     if (url.pathname === '/upload') { state.uploads++; return json({ code: 0, data: { image_url: cdn } }); }
     if (url.pathname === '/external-import') { state.externalImports++; return json({ code: 0 }); }
+    if (url.pathname === '/x/dynamic/feed/create/dyn') { state.submits++; return json({ code: 0 }); }
     if (url.pathname === '/platform/upload/text/new-edit') return route.fulfill({ contentType: 'text/html', body: '<iframe style="width:900px;height:850px" src="/york/read-editor?aid=42"></iframe>' });
     if (url.pathname === '/york/read-editor') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><style>[contenteditable="true"]{min-height:200px}</style>
       <textarea placeholder="请输入标题"></textarea><div class="ProseMirror" contenteditable="true"></div><div class="ProseMirror" contenteditable="false">预览</div>
-      <eva3-toolbar-image>图片</eva3-toolbar-image><button id="save">保存为草稿</button><button>发布</button>
+      <eva3-toolbar-image>图片</eva3-toolbar-image><button id="save">保存为草稿</button><button id="publish">发布</button>
       <script>
       const body=document.querySelector('[contenteditable="true"]'),title=document.querySelector('textarea');
       setTimeout(async()=>{const {data}=await (await fetch('/x/dynamic/feed/article/draft/view?article_id=42')).json();title.value=data.draft.title;body.innerHTML=${JSON.stringify(state.html)};},80);
       body.addEventListener('paste',event=>{
         event.preventDefault();const parsed=new DOMParser().parseFromString(event.clipboardData.getData('text/html'),'text/html');
+        for (const span of parsed.querySelectorAll('span[style]')) {
+          if (span.textContent !== 'INSTALL.md') continue;
+          const link = parsed.createElement('a');
+          link.href = 'http://install.md';
+          link.textContent = span.textContent;
+          span.replaceWith(link);
+        }
         for(const image of parsed.querySelectorAll('img')){
           if(image.getAttribute('data-eva-image')!=='enhanced'){
             fetch('/external-import',{method:'POST'});image.src='https://article.biliimg.com/bfs/article/changed.png';
@@ -117,6 +125,7 @@ async function modernFixture(t, options = {}) {
         document.execCommand('insertHTML',false,parsed.body.innerHTML);
       });
       save.onclick=()=>fetch('/x/dynamic/feed/article/draft/add',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:title.value,html:body.innerHTML})});
+      publish.onclick=()=>{fetch('/x/dynamic/feed/create/dyn',{method:'POST'}).catch(()=>{});};
       document.querySelector('eva3-toolbar-image').onclick=()=>{
         const input=document.createElement('input');input.type='file';input.accept='image/*';input.hidden=true;document.body.append(input);
         input.onchange=async()=>{const data=new FormData();data.append('file',input.files[0]);const result=await(await fetch('/upload',{method:'POST',body:data})).json();const image=document.createElement('img');image.src=result.data.image_url;body.append(image);};input.click();
@@ -148,4 +157,24 @@ test('a wrong server draft ID or missing rich body is rejected before editing', 
     await assert.rejects(f.editor.writeDraft({ title: '测试文章', html }, [], { id: '42' }, async () => {}, f.output), { code: 'SAVED_DRAFT_UNCONFIRMED' });
     assert.equal(f.state.saves, 0); assert.equal(f.state.uploads, 0);
   }
+});
+
+test('publication inspection blocks the modern editor submission before it reaches the server', async t => {
+  const f = await modernFixture(t);
+  const observation = await f.editor.inspectPublication('42', { title: f.state.title, html: f.state.html });
+  assert.equal(observation.candidateCount, 1);
+  assert.deepEqual(observation.blockedRequests, [{ method: 'POST', host: 'member.bilibili.com', path: '/x/dynamic/feed/create/dyn' }]);
+  assert.equal(f.state.submits, 0);
+  assert.equal(f.state.saves, 0);
+});
+
+test('modern paste keeps a Markdown filename copyable and unlinked', async t => {
+  const f = await modernFixture(t);
+  const prepared = { title: '原始标题', html: '<p>文件 <span style="background-color: rgb(241, 242, 243)">INSTALL.md</span> 可复制。</p>' };
+  await f.editor.writeDraft(prepared, [], { id: '42' }, async () => {}, f.output);
+  const saved = await f.editor.readDraft('42');
+  assert.match(saved.html, />INSTALL\.md<\/span>/);
+  assert.doesNotMatch(saved.html, /http:\/\/install\.md|⋅/i);
+  assert.equal(f.state.saves, 1);
+  assert.equal(f.state.submits, 0);
 });

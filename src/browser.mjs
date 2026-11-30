@@ -40,10 +40,10 @@ export async function readStorageState(file, platform = 'zhihu', serialized) {
   return state;
 }
 
-export async function launchSession(stateFile, { headed = false, platform = 'zhihu', serialized } = {}) {
+export async function launchSession(stateFile, { headed = false, platform = 'zhihu', serialized, serviceWorkers } = {}) {
   const storageState = await readStorageState(stateFile, platform, serialized);
   const browser = await chromium.launch({ headless: !headed });
-  const context = await browser.newContext({ storageState, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 1000 } });
+  const context = await browser.newContext({ storageState, serviceWorkers, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 1000 } });
   context.setDefaultTimeout(15_000);
   return { browser, context };
 }

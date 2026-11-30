@@ -9,7 +9,7 @@ export function actionInputs(env = process.env) {
   const platform = env.SYNC_PLATFORM || 'zhihu';
   if (!['zhihu', 'bilibili'].includes(platform)) fail('ARGUMENT_INVALID', 'Unsupported synchronization platform.');
   const mode = env.SYNC_MODE || 'plan';
-  if (!['plan', 'verify', 'apply', ...(platform === 'bilibili' ? ['draft'] : [])].includes(mode)) fail('ARGUMENT_INVALID', 'Unsupported synchronization mode.');
+  if (!['plan', 'verify', 'apply', ...(platform === 'bilibili' ? ['draft', 'inspect'] : [])].includes(mode)) fail('ARGUMENT_INVALID', 'Unsupported synchronization mode.');
   const article = env.SYNC_ARTICLE || 'all';
   if (article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(article)) fail('ARGUMENT_INVALID', 'Invalid article selection.');
   const sourceRoot = path.resolve(env.GITHUB_WORKSPACE || process.cwd(), env.SYNC_SOURCE_ROOT || '.');

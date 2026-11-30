@@ -23,7 +23,8 @@ const { values } = parseArgs({ options: {
   output: { type: 'string' }, cache: { type: 'string' }, 'state-file': { type: 'string' }, registry: { type: 'string' },
   'expected-sha': { type: 'string' }, headed: { type: 'boolean', default: false },
 } });
-if (!['plan', 'verify', 'draft', 'apply'].includes(values.mode) || values.article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(values.article)) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
+if (!['plan', 'verify', 'draft', 'inspect', 'apply'].includes(values.mode) || values.article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(values.article)) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
+if (values.mode === 'inspect' && values.article === 'all') fail('ARGUMENT_INVALID', 'Inspect one explicitly selected article.');
 const work = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-sync-'));
 const output = path.resolve(values.output ?? path.join(work, 'output'));
 const sourceRoot = path.resolve(values['source-root']);
@@ -67,7 +68,9 @@ try {
   else {
     const stateFile = values['state-file'] ?? process.env.BILIBILI_STORAGE_STATE_FILE;
     if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Bilibili storage state is required.');
-    session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili', serialized: serialized || undefined });
+    const serviceWorkers = values.mode === 'inspect' ? 'block' : undefined;
+    session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili', serialized: serialized || undefined, serviceWorkers });
+    if (values.mode === 'inspect') await session.context.routeWebSocket('**/*', route => route.close());
     await synchronizeBilibili({ config, registry, store, articles, items, mode: values.mode, editor: new BilibiliEditor(session.context), output, sourceCommit, report });
   }
   report.status = report.articles.some(article => article.status === 'failed') ? 'failed' : report.articles.some(article => article.status === 'different') ? 'different' : report.articles.some(article => ['review_pending', 'new_article'].includes(article.status)) ? 'pending' : 'success';

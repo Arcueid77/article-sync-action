@@ -10,6 +10,7 @@ export function bilibiliContentHash(article) {
 }
 
 export async function synchronizeBilibili({ config, registry, store, articles, items, mode, editor, output, sourceCommit, report }) {
+  const readOnly = mode === 'verify' || mode === 'inspect';
   await editor.assertAuthor(config.authorMid);
   for (const item of items) {
     const slug = item.prepared.slug;
@@ -28,20 +29,25 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
       if (entry && (entry.publicUrl || ['submitting', 'review_pending', 'published'].includes(entry.stage))) published = await editor.readPublished(entry, config.authorMid);
       if (entry && ['submitting', 'review_pending'].includes(entry.stage)) {
         if (!published || bilibiliContentHash(published) !== entry.renderHash) { report.articles.push({ slug, id: entry.id, status: 'review_pending' }); continue; }
-        if (mode !== 'verify') { entry.stage = 'published'; entry.publicUrl = published.publicUrl; await store.save(registry); }
+        if (!readOnly) { entry.stage = 'published'; entry.publicUrl = published.publicUrl; await store.save(registry); }
       }
       if (published && expected && compareBilibiliArticle(expected, published).ok) {
-        if (mode !== 'verify') {
+        if (!readOnly) {
           registry.articles[slug] = { ...entry, stage: 'published', publicUrl: published.publicUrl, sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(expected), sourceCommit };
           await store.save(registry);
         }
         report.articles.push({ slug, id: entry.id, status: 'already_current', publicUrl: published.publicUrl }); continue;
       }
-      if (mode === 'verify') {
+      if (readOnly) {
         if (!entry) { report.articles.push({ slug, status: 'new_article' }); continue; }
         const actual = published ?? await editor.readDraft(entry.id);
         const validation = expected ? compareBilibiliArticle(expected, actual) : { ok: false, checks: { uploadedImages: false } };
         await writeJson(path.join(directory, 'verification.json'), validation);
+        if (mode === 'inspect' && expected && !published && entry.stage === 'draft') {
+          const publicationForm = await editor.inspectPublication(entry.id, expected);
+          const status = publicationForm.validation.ok ? validation.ok ? 'draft_current' : 'preview_current' : 'different';
+          report.articles.push({ slug, id: entry.id, status, validation, publicationForm }); continue;
+        }
         report.articles.push({ slug, id: entry.id, status: validation.ok ? 'draft_current' : 'different', validation }); continue;
       }
       if (!entry) {

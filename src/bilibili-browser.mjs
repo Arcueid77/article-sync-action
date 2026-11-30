@@ -161,6 +161,45 @@ export class BilibiliEditor {
     const controls = await this.open(id);
     try { return await this.snapshot(controls); } finally { await controls.page.close(); }
   }
+  async inspectPublication(id, expected) {
+    const controls = await this.open(id);
+    const requests = [];
+    const block = async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if ((url.hostname === 'bilibili.com' || url.hostname.endsWith('.bilibili.com')) && /^\/(?:x|api)\//.test(url.pathname) && requests.length < 20) {
+        requests.push({ method: request.method(), host: url.hostname, path: url.pathname });
+      }
+      await route.abort();
+    };
+    const labels = ['发布', '提交文章', '更新文章', '确认发布', '立即发布', '继续投稿', '发布设置', '分类', '分区', '封面', '标签', '话题', '原创', '转载', '创作声明', '定时发布', '发布范围', '可见范围'];
+    const visibleLabels = async scope => {
+      const matches = await Promise.all(labels.map(async label => [label, await scope.getByText(label, { exact: true }).filter({ visible: true }).count()]));
+      return Object.fromEntries(matches.filter(([, count]) => count));
+    };
+    await this.context.route('**/*', block);
+    try {
+      let validation = compareBilibiliArticle(expected, await this.snapshot(controls));
+      if (!validation.ok) {
+        await controls.title.fill(expected.title);
+        await this.replaceBody(controls, controls.modern ? bilibiliClipboardHtml(expected.html) : expected.html);
+        validation = compareBilibiliArticle(expected, await this.snapshot(controls));
+      }
+      if (!validation.ok) return { modern: controls.modern, validation, blockedRequests: requests };
+      const before = { editor: await visibleLabels(controls.scope), outer: controls.modern ? await visibleLabels(controls.page) : {} };
+      const trigger = controls.scope.getByText(/^(?:发布|提交文章|更新文章)$/, { exact: true }).filter({ visible: true });
+      const candidateCount = await trigger.count();
+      if (candidateCount === 1) {
+        await trigger.click({ timeout: 5000 });
+        await controls.page.waitForTimeout(1200);
+      }
+      const after = { editor: await visibleLabels(controls.scope), outer: controls.modern ? await visibleLabels(controls.page) : {} };
+      return { modern: controls.modern, validation, candidateCount, before, after, blockedRequests: requests };
+    } finally {
+      await controls.page.close();
+      await this.context.unroute('**/*', block);
+    }
+  }
   async upload(controls, asset) {
     const acknowledgement = controls.page.waitForResponse(response => {
       const url = new URL(response.url());
@@ -219,7 +258,28 @@ export class BilibiliEditor {
       }
       await controls.body.press('ControlOrMeta+V');
       await controls.scope.waitForFunction(({ expected, selector }) => document.querySelector(selector)?.textContent.normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF]/gu, '').includes(expected), { expected: describeHtml(html).text.slice(0, 30), selector: bodySelector }, { timeout: 15_000 });
+      if (controls.modern) await this.restoreMarkdownFilenames(controls, html);
     } finally { await controls.scope.evaluate(() => navigator.clipboard.writeText('')).catch(() => {}); }
+  }
+  async restoreMarkdownFilenames({ body, page }, clipboardHtml) {
+    const count = (clipboardHtml.match(/⋅md\b/gi) ?? []).length;
+    for (let index = 0; index < count; index++) {
+      const selected = await body.evaluate(editor => {
+        const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          const match = /[a-z0-9_-]+(⋅)md\b/i.exec(node.data);
+          if (!match) continue;
+          const offset = match.index + match[0].indexOf(match[1]);
+          window.getSelection().setBaseAndExtent(node, offset, node, offset + 1);
+          return true;
+        }
+        return false;
+      });
+      if (!selected) break;
+      await page.keyboard.insertText('.');
+    }
+    if (count && await body.evaluate(editor => /⋅md\b/i.test(editor.textContent))) fail('FORMAT_MISMATCH', 'A temporary Markdown filename separator remains in the editor.');
   }
   async writeDraft(prepared, assets, entry, onImage, outputDirectory) {
     const controls = await this.open(entry.id);
