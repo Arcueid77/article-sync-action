@@ -20,6 +20,36 @@ test('an explicit Bilibili batch preserves its order and cannot select the same 
   assert.throws(() => actionInputs({ SYNC_PLATFORM: 'zhihu', SYNC_ARTICLE: 'intro,follow-up' }), { code: 'ARGUMENT_INVALID' });
 });
 
+test('a gray code mark retains its nested authored emphasis', () => {
+  const title = '原样';
+  const expected = '<p><strong><span style="background-color: rgb(241, 242, 243)">LastExit</span></strong></p>';
+  const actual = '<p><span style="background: linear-gradient(transparent 50%, var(--Ga1) 50%);"><strong data-eva3-scoped>LastExit</strong></span></p>';
+  assert.equal(compareBilibiliArticle({ title, html: expected }, { title, html: actual }).ok, true);
+  assert.equal(compareBilibiliArticle({ title, html: expected }, { title, html: actual.replace(/<\/?strong[^>]*>/g, '') }).ok, false);
+});
+
+test('Bilibili rendering keeps adjacent lists separate and keeps one authored navigation link', () => {
+  const c = config();
+  c.articles.first = { id: '42', enabled: true, published: true, publicUrl: 'https://www.bilibili.com/opus/4200' };
+  const first = article('first'), second = article();
+  second.data.seriesOrder = 1;
+  second.body = '[上一篇](/blog/first)\n\n<ul><li>甲</li></ul><ul><li>乙</li></ul>';
+  const prepared = renderBilibiliArticle(second, c, new Map([['first', first], [second.slug, second]]));
+  assert.equal(prepared.html.split(c.articles.first.publicUrl).length - 1, 1);
+  assert.match(prepared.html, /<\/ul>\s*<hr>\s*<ul>/);
+});
+
+test('an unpublished immediate neighbor is not replaced with a different chapter', () => {
+  const c = config();
+  c.articles.first = { id: '42', enabled: true, published: true, publicUrl: 'https://www.bilibili.com/opus/4200' };
+  c.articles.middle = { enabled: true, published: false };
+  const first = article('first'), middle = article('middle'), third = article();
+  middle.data.seriesOrder = 1;
+  third.data.seriesOrder = 2;
+  const prepared = renderBilibiliArticle(third, c, new Map([['first', first], ['middle', middle], [third.slug, third]]));
+  assert.doesNotMatch(prepared.html, /bilibili\.com\/opus\/4200/);
+});
+
 test('Bilibili configuration, owner and stable URL boundaries are explicit', () => {
   assert.doesNotThrow(() => validateBilibiliConfig(config()));
   for (const bad of [{ authorMid: 12345 }, { platform: 'zhihu' }, { articles: { intro: { enabled: true, published: true, id: '42', publicUrl: 'https://evil.example/opus/42' } } }]) assert.throws(() => validateBilibiliConfig({ ...config(), ...bad }));
@@ -135,7 +165,7 @@ test('draft reruns reuse one ID and do not publish', async () => {
   assert.equal(f.saved[0].articles.intro.stage, 'allocating'); assert.equal(f.inputs.report.articles[0].status, 'draft_saved');
 });
 
-test('a previously verified draft keeps the same rendering when another article becomes public', async () => {
+test('readback preserves the saved rendering and submission updates links that became public', async () => {
   const f = await fixture();
   const neighbor = article('neighbor');
   neighbor.data.seriesOrder = 1;
@@ -144,18 +174,37 @@ test('a previously verified draft keeps the same rendering when another article 
   await synchronizeBilibili(f.inputs);
   assert.deepEqual(f.inputs.registry.articles.intro.renderedLinks, {});
   f.inputs.registry.articles.neighbor = { id: '43', stage: 'published', sourceUrl: 'https://blog.example/blog/neighbor', publicUrl: 'https://www.bilibili.com/opus/4300', images: {} };
+  f.inputs.mode = 'verify';
+  f.inputs.report.articles = [];
+  await synchronizeBilibili(f.inputs);
+  assert.equal(f.inputs.report.articles[0].status, 'draft_current');
+  f.inputs.report.articles = [];
   f.inputs.mode = 'apply';
   f.inputs.editor.submit = async (entry, prepared, persist) => {
     assert.equal(entry.id, '42');
     assert.equal(bilibiliContentHash(prepared), entry.renderHash);
-    assert.doesNotMatch(prepared.html, /bilibili\.com\/opus\/4300/);
+    assert.match(prepared.html, /bilibili\.com\/opus\/4300/);
     await persist();
     f.state.submissions++;
   };
   await synchronizeBilibili(f.inputs);
-  assert.equal(f.state.writes, 1);
+  assert.equal(f.state.writes, 2);
   assert.equal(f.state.submissions, 1);
   assert.equal(f.inputs.registry.articles.intro.stage, 'review_pending');
+});
+
+test('a freshly accepted publication can supply verified links to the next article', async () => {
+  const f = await fixture('apply');
+  f.inputs.editor.submit = async (_entry, prepared, persist) => {
+    await persist();
+    f.state.submissions++;
+    f.state.published = { ...prepared, publicUrl: 'https://www.bilibili.com/opus/4200' };
+    return { publicUrl: f.state.published.publicUrl };
+  };
+  await synchronizeBilibili(f.inputs);
+  assert.equal(f.state.submissions, 1);
+  assert.equal(f.inputs.registry.articles.intro.stage, 'published');
+  assert.equal(f.inputs.report.articles[0].status, 'published');
 });
 
 test('pending review does not resubmit, and reconciliation records a confirmed public article', async () => {

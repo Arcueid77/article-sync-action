@@ -18,8 +18,9 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
     let entry = registry.articles[slug];
     try {
       const article = articles.get(slug);
-      const sameSource = mode !== 'draft' && entry && entry.sourceHash === article.sourceHash;
-      const effective = effectiveBilibiliConfig(config, registry, articles, sameSource ? entry.renderedLinks : undefined);
+      const savedRendering = mode !== 'draft' && entry && entry.sourceHash === article.sourceHash
+        && (mode !== 'apply' || entry.stage !== 'draft');
+      const effective = effectiveBilibiliConfig(config, registry, articles, savedRendering ? entry.renderedLinks : undefined);
       let prepared = renderBilibiliArticle(article, effective, articles);
       let renderedLinks = publishedBilibiliLinks(effective);
       if (entry?.stage === 'allocating') fail('CREATE_OUTCOME_UNKNOWN', 'An earlier allocation has no confirmed ID. Reconcile it before creating another draft.');
@@ -30,9 +31,9 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
       let expected;
       try { expected = materialize(prepared); }
       catch (error) { if (error.code !== 'ASSET_NOT_UPLOADED') throw error; }
-      if (sameSource && !entry.renderedLinks && entry.renderHash && expected && entry.renderHash !== bilibiliContentHash(expected)) {
-        const previousLinks = publishedBilibiliLinks(config);
-        const previous = renderBilibiliArticle(article, effectiveBilibiliConfig(config, registry, articles, previousLinks), articles);
+      if (savedRendering && entry.renderHash && expected && entry.renderHash !== bilibiliContentHash(expected)) {
+        const previousLinks = entry.renderedLinks ?? publishedBilibiliLinks(config);
+        const previous = renderBilibiliArticle(article, effectiveBilibiliConfig(config, registry, articles, previousLinks), articles, { legacyNavigation: true });
         const candidate = materialize(previous);
         if (entry.renderHash === bilibiliContentHash(candidate)) {
           prepared = previous;
@@ -85,11 +86,31 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
       }
       if (mode === 'draft') { report.articles.push({ slug, id: entry.id, status: 'draft_saved' }); continue; }
       const receipt = await editor.submit(entry, expected, async () => { entry.stage = 'submitting'; await store.save(registry); });
-      // A submit click is never treated as publication evidence. A later run reads the public body.
+      // Persist the acknowledgement before attempting a separate public read.
       entry.stage = 'review_pending';
       if (receipt?.publicUrl) entry.publicUrl = receipt.publicUrl;
       await store.save(registry);
-      report.articles.push({ slug, id: entry.id, status: 'review_pending', ...(entry.publicUrl ? { publicUrl: entry.publicUrl } : {}) });
+      const result = { slug, id: entry.id, status: 'review_pending', ...(entry.publicUrl ? { publicUrl: entry.publicUrl } : {}) };
+      if (entry.publicUrl) {
+        let actual;
+        try { actual = await editor.readPublished(entry, config.authorMid); }
+        catch (error) {
+          result.readbackCode = error.code ?? 'PUBLISHED_READ_UNCONFIRMED';
+          if (['AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'WEBSITE_ACCESS_RESTRICTED'].includes(result.readbackCode)) {
+            report.articles.push(result); break;
+          }
+        }
+        if (actual) {
+          result.validation = comparePublishedBilibiliArticle(expected, actual);
+          if (result.validation.ok) {
+            entry.stage = 'published';
+            entry.publicUrl = actual.publicUrl;
+            await store.save(registry);
+            Object.assign(result, { status: 'published', publicUrl: actual.publicUrl });
+          }
+        }
+      }
+      report.articles.push(result);
     } catch (error) {
       report.articles.push({ slug, id: entry?.id, status: 'failed', code: error.code ?? 'BILIBILI_SYNC_FAILED' });
       if (/^REGISTRY_/.test(error.code ?? '') || ['AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'WEBSITE_ACCESS_RESTRICTED', 'ARTICLE_LIST_UNCONFIRMED'].includes(error.code)) break;

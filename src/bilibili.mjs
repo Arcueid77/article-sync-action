@@ -102,18 +102,26 @@ function rewriteBilibiliLink(href, config, articles) {
   return u.href;
 }
 
-function appendBilibiliNavigation($, article, config, articles) {
+function appendBilibiliNavigation($, article, config, articles, legacyNavigation) {
   if (!article.data.series) return;
-  const members = [...articles.values()].filter(item => item.data.series === article.data.series && !item.data.draft && (item.slug === article.slug || config.articles[item.slug]?.published)).sort((a, b) => a.data.seriesOrder - b.data.seriesOrder);
+  const members = [...articles.values()].filter(item => item.data.series === article.data.series && !item.data.draft
+    && (!legacyNavigation || item.slug === article.slug || config.articles[item.slug]?.published)).sort((a, b) => a.data.seriesOrder - b.data.seriesOrder);
   if (new Set(members.map(item => item.data.seriesOrder)).size !== members.length) fail('SOURCE_INVALID', 'Duplicate series order.');
   const i = members.findIndex(item => item.slug === article.slug);
-  const links = [[members[i - 1], '上一篇'], [members[i + 1], '下一篇']].filter(([item]) => item && config.articles[item.slug]?.publicUrl).map(([item, label]) => `<a href="${escapeHtml(config.articles[item.slug].publicUrl)}">${label}：${escapeHtml(displayTitle(item.data, config))}</a>`);
+  const authored = new Set($('a[href]').toArray().map(link => $(link).attr('href')));
+  const links = [[members[i - 1], '上一篇'], [members[i + 1], '下一篇']].flatMap(([item, label]) => {
+    const binding = item && config.articles[item.slug];
+    const url = binding?.published && binding.publicUrl;
+    if (!url || !legacyNavigation && authored.has(url)) return [];
+    return [`<a href="${escapeHtml(url)}">${label}：${escapeHtml(displayTitle(item.data, config))}</a>`];
+  });
   if (links.length) $.root().append(`<hr><p>${links.join('<br>')}</p>`);
 }
 
-export function renderBilibiliArticle(article, config, articles) {
+export function renderBilibiliArticle(article, config, articles, { legacyNavigation = false } = {}) {
   const binding = config.articles[article.slug];
-  const prepared = renderArticle(article, { ...config, columns: {}, richTableMode: 'rows' }, articles, { allowNew: true, allowPendingLinks: true, target: { title: binding?.title ?? displayTitle(article.data, config), titleLimit: 40, rewriteLink: rewriteBilibiliLink, appendNavigation: appendBilibiliNavigation } });
+  const appendNavigation = ($, current, settings, posts) => appendBilibiliNavigation($, current, settings, posts, legacyNavigation);
+  const prepared = renderArticle(article, { ...config, columns: {}, richTableMode: 'rows' }, articles, { allowNew: true, allowPendingLinks: true, target: { title: binding?.title ?? displayTitle(article.data, config), titleLimit: 40, rewriteLink: rewriteBilibiliLink, appendNavigation } });
   const $ = load(prepared.html, null, false);
   // The native editor has no inline-code mark. Its textStyle mark supports
   // background colors, so retain an explicit visual code distinction there.
@@ -128,6 +136,7 @@ export function renderBilibiliArticle(article, config, articles) {
     $(table).replaceWith('<ul>' + data.map(row => '<li>' + $(row).children('td,th').toArray().map((cell, i) => `<p>${header[i] ? `<strong>${header[i]}</strong>：` : ''}${$(cell).html()}</p>`).join('') + '</li>').join('') + '</ul>');
     prepared.notices.push('Table expanded into row items for Bilibili.');
   });
+  $('ul').each((_, list) => { if ($(list).next().is('ul')) $(list).after('<hr>'); });
   if (!binding?.sourceUrl) $.root().append(`<hr><p>原文：<a href="${escapeHtml(publicSourceUrl(config, article.slug))}">博客原文</a></p>`);
   return { ...prepared, html: $.html(), authorMid: config.authorMid, url: binding?.publicUrl, notices: prepared.notices.map(value => value.replaceAll('Zhihu', 'Bilibili')) };
 }
@@ -156,13 +165,18 @@ export function materializeBilibiliImages(html, images) {
   return $.html();
 }
 
-export function bilibiliClipboardHtml(html) {
+export function bilibiliClipboardHtml(html, literalEdits = []) {
   const $ = load(html, null, false);
-  // The native paste handler treats Markdown filenames as .md domains.
-  // Keep their text split until the editor has applied the native gray mark.
+  // Keep literal URLs and .md filenames out of the native paste linkifier.
+  // Their ASCII punctuation is restored in the editor before checking the result.
   $('span[style="background-color: rgb(241, 242, 243)"]').each((_, span) => {
     const value = $(span).text();
-    if (/^[a-z0-9_-]+\.md$/i.test(value)) $(span).text(value.replace('.', '⋅'));
+    const protectedValue = /^https?:\/\/\S+$/i.test(value) ? value.replaceAll('.', '⋅').replaceAll(':', '∶')
+      : /^[a-z0-9_-]+\.md$/i.test(value) ? value.replace('.', '⋅') : value;
+    if (protectedValue !== value) {
+      literalEdits.push({ protectedValue, value });
+      $(span).text(protectedValue);
+    }
   });
   $('img').each((_, image) => {
     const url = bilibiliImageUrl($(image).attr('src'));
@@ -237,7 +251,7 @@ export function normalizeBilibiliHtml(html) {
   $('img.ProseMirror-separator').filter((_, image) => !$(image).attr('src')).remove();
   $('span[style]').each((_, span) => {
     const style = $(span).attr('style');
-    if (/(?:^|;)\s*background(?:-color)?\s*:\s*(?:rgb\(\s*241\s*,\s*242\s*,\s*243\s*\)|#f1f2f3|linear-gradient\(\s*transparent\s+50%\s*,\s*var\(--Ga1(?:\s*,\s*#f1f2f3)?\)\s+50%\s*\))\s*(?:;|$)/i.test(style)) $(span).replaceWith(`<code>${escapeHtml($(span).text())}</code>`);
+    if (/(?:^|;)\s*background(?:-color)?\s*:\s*(?:rgb\(\s*241\s*,\s*242\s*,\s*243\s*\)|#f1f2f3|linear-gradient\(\s*transparent\s+50%\s*,\s*var\(--Ga1(?:\s*,\s*#f1f2f3)?\)\s+50%\s*\))\s*(?:;|$)/i.test(style)) $(span).replaceWith($('<code>').attr('style', style).append($(span).contents()));
   });
   return $.html();
 }

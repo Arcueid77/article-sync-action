@@ -111,9 +111,9 @@ async function modernFixture(t, options = {}) {
       body.addEventListener('paste',event=>{
         event.preventDefault();const parsed=new DOMParser().parseFromString(event.clipboardData.getData('text/html'),'text/html');
         for (const span of parsed.querySelectorAll('span[style]')) {
-          if (span.textContent !== 'INSTALL.md') continue;
+          if (span.textContent !== 'INSTALL.md' && !span.textContent.startsWith('http://') && !span.textContent.startsWith('https://')) continue;
           const link = parsed.createElement('a');
-          link.href = 'http://install.md';
+          link.href = span.textContent === 'INSTALL.md' ? 'http://install.md' : span.textContent;
           link.textContent = span.textContent;
           span.replaceWith(link);
         }
@@ -192,13 +192,14 @@ test('the modern editor requires the public audience and waits for one opus rece
   assert.equal(receipt.publicUrl, 'https://www.bilibili.com/opus/1234567890123456789');
 });
 
-test('modern paste keeps a Markdown filename copyable and unlinked', async t => {
+test('modern paste keeps Markdown filenames and code URLs copyable and unlinked', async t => {
   const f = await modernFixture(t);
-  const prepared = { title: '原始标题', html: '<p>文件 <span style="background-color: rgb(241, 242, 243)">INSTALL.md</span> 可复制。</p>' };
+  const prepared = { title: '原始标题', html: '<p>文件 <span style="background-color: rgb(241, 242, 243)">INSTALL.md</span> 与 <span style="background-color: rgb(241, 242, 243)">http://127.0.0.1:8790/ui</span> 可复制。</p>' };
   await f.editor.writeDraft(prepared, [], { id: '42' }, async () => {}, f.output);
   const saved = await f.editor.readDraft('42');
   assert.match(saved.html, />INSTALL\.md<\/span>/);
-  assert.doesNotMatch(saved.html, /http:\/\/install\.md|⋅/i);
+  assert.match(saved.html, />http:\/\/127\.0\.0\.1:8790\/ui<\/span>/);
+  assert.doesNotMatch(saved.html, /href|⋅|∶/i);
   assert.equal(f.state.saves, 1);
   assert.equal(f.state.submits, 0);
 });

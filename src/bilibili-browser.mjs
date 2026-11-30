@@ -217,7 +217,7 @@ export class BilibiliEditor {
       let validation = compareBilibiliArticle(expected, await this.snapshot(controls));
       if (!validation.ok) {
         await controls.title.fill(expected.title);
-        await this.replaceBody(controls, controls.modern ? bilibiliClipboardHtml(expected.html) : expected.html);
+        await this.replaceBody(controls, expected.html);
         validation = compareBilibiliArticle(expected, await this.snapshot(controls));
       }
       if (!validation.ok) return { modern: controls.modern, validation, blockedRequests: requests };
@@ -272,6 +272,8 @@ export class BilibiliEditor {
     return url;
   }
   async replaceBody(controls, html) {
+    const literalEdits = [];
+    if (controls.modern) html = bilibiliClipboardHtml(html, literalEdits);
     await controls.page.bringToFront();
     await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(controls.scope.url()).origin });
     await controls.scope.evaluate(async html => {
@@ -294,28 +296,30 @@ export class BilibiliEditor {
       }
       await controls.body.press('ControlOrMeta+V');
       await controls.scope.waitForFunction(({ expected, selector }) => document.querySelector(selector)?.textContent.normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF]/gu, '').includes(expected), { expected: describeHtml(html).text.slice(0, 30), selector: bodySelector }, { timeout: 15_000 });
-      if (controls.modern) await this.restoreMarkdownFilenames(controls, html);
+      if (literalEdits.length) await this.restoreClipboardLiterals(controls, literalEdits);
     } finally { await controls.scope.evaluate(() => navigator.clipboard.writeText('')).catch(() => {}); }
   }
-  async restoreMarkdownFilenames({ body, page }, clipboardHtml) {
-    const count = (clipboardHtml.match(/⋅md\b/gi) ?? []).length;
-    for (let index = 0; index < count; index++) {
-      const selected = await body.evaluate(editor => {
-        const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-        while (walker.nextNode()) {
-          const node = walker.currentNode;
-          const match = /[a-z0-9_-]+(⋅)md\b/i.exec(node.data);
-          if (!match) continue;
-          const offset = match.index + match[0].indexOf(match[1]);
-          window.getSelection().setBaseAndExtent(node, offset, node, offset + 1);
-          return true;
-        }
-        return false;
-      });
-      if (!selected) break;
-      await page.keyboard.insertText('.');
+  async restoreClipboardLiterals({ body, page }, edits) {
+    for (const { protectedValue, value } of edits) {
+      let current = protectedValue;
+      for (let index = 0; index < value.length; index++) {
+        if (protectedValue[index] === value[index]) continue;
+        const selected = await body.evaluate((editor, { current, index }) => {
+          const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) {
+            const node = walker.currentNode;
+            const start = node.data.indexOf(current);
+            if (start < 0 || !node.parentElement?.closest('span[style]')) continue;
+            window.getSelection().setBaseAndExtent(node, start + index, node, start + index + 1);
+            return true;
+          }
+          return false;
+        }, { current, index });
+        if (!selected) fail('FORMAT_MISMATCH', 'The editor did not preserve a literal inline value during paste.');
+        await page.keyboard.insertText(value[index]);
+        current = current.slice(0, index) + value[index] + current.slice(index + 1);
+      }
     }
-    if (count && await body.evaluate(editor => /⋅md\b/i.test(editor.textContent))) fail('FORMAT_MISMATCH', 'A temporary Markdown filename separator remains in the editor.');
   }
   async writeDraft(prepared, assets, entry, onImage, outputDirectory) {
     const controls = await this.open(entry.id);
@@ -334,7 +338,7 @@ export class BilibiliEditor {
       }
       const expected = { ...prepared, html: materializeBilibiliImages(prepared.html, uploaded) };
       await controls.title.fill(prepared.title);
-      await this.replaceBody(controls, controls.modern ? bilibiliClipboardHtml(expected.html) : expected.html);
+      await this.replaceBody(controls, expected.html);
       const actualEditor = await this.snapshot(controls);
       await writeJson(path.join(outputDirectory, 'after-editor.json'), actualEditor);
       const validation = compareBilibiliArticle(expected, actualEditor);
