@@ -424,7 +424,7 @@ export class BilibiliEditor {
       return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded };
     } finally { await page.close(); }
   }
-  async inspectPublishedEditing(entry, authorMid) {
+  async inspectPublishedEditing(entry, authorMid, title) {
     if (!publicBilibiliUrl(entry.publicUrl)) fail('PUBLISHED_READ_UNCONFIRMED', 'Inspect a verified public article URL.');
     const page = await this.context.newPage();
     let editUrl;
@@ -433,7 +433,7 @@ export class BilibiliEditor {
       let url;
       try { url = new URL(value, entry.publicUrl); } catch { return; }
       const editorHost = url.origin === 'https://member.bilibili.com' || url.origin === 'https://www.bilibili.com';
-      if (!editorHost || !/^\/(?:platform\/upload\/text(?:\/[^/?#]+)?|read\/editor\/?|york\/read-editor)$/.test(url.pathname)) return;
+      if (!editorHost || !/^\/(?:platform\/upload\/text(?:\/[^/?#]+)?|read\/editor\/?|york\/read-editor|opus\/(?:edit|editor)(?:\/[^/?#]+)?)$/.test(url.pathname)) return;
       const query = new URLSearchParams();
       for (const key of ['aid', 'article_id', 'opus_id', 'dynamic_id', 'type', 'draft_id']) {
         const value = url.searchParams.get(key);
@@ -450,22 +450,28 @@ export class BilibiliEditor {
       if (!response?.ok()) fail('PUBLISHED_READ_UNCONFIRMED', 'The public editor link cannot be inspected.');
       const owner = await page.evaluate(() => String(window.__INITIAL_STATE__?.detail?.basic?.uid ?? window.__INITIAL_STATE__?.readInfo?.author?.mid ?? ''));
       if (owner !== authorMid) fail('AUTHOR_MISMATCH', 'The public article belongs to another author.');
+      const rows = (await this.ownedInventory('article')).filter(item => item.title === title
+        && (opusPublicationUrl({ data: item }) === entry.publicUrl || item.view_url === entry.publicUrl));
+      if (rows.length === 1) {
+        observe(rows[0].edit_url);
+        if (editUrl) return { managementRows: rows.length, editUrl };
+      }
       const menu = page.locator('.opus-module-author__more .opus-more__btn').filter({ visible: true });
       const menuCount = await menu.count();
-      if (menuCount !== 1) return { menuCount, editCount: 0 };
+      if (menuCount !== 1) return { managementRows: rows.length, menuCount, editCount: 0 };
       await this.context.route('**/*', block);
       const edit = page.getByText(/^(?:编辑|编辑稿件|编辑内容|修改稿件|编辑文章)$/, { exact: true }).filter({ visible: true });
       await menu.hover();
       if (!await edit.count()) await menu.click({ timeout: 5000 });
       const editCount = await edit.count();
-      if (editCount !== 1) return { menuCount, editCount };
+      if (editCount !== 1) return { managementRows: rows.length, menuCount, editCount };
       const href = await edit.evaluate(node => node.closest('a[href]')?.getAttribute('href'));
       observe(href);
       if (!editUrl) {
         await edit.click({ timeout: 5000 }).catch(() => {});
         await page.waitForTimeout(1000);
       }
-      return { menuCount, editCount, ...(editUrl ? { editUrl } : {}) };
+      return { managementRows: rows.length, menuCount, editCount, ...(editUrl ? { editUrl } : {}) };
     } finally {
       await page.close();
       await this.context.unroute('**/*', block);

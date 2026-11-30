@@ -27,7 +27,7 @@ const selection = values.article.split(',');
 if (!['plan', 'verify', 'draft', 'inspect', 'apply', 'reconcile'].includes(values.mode) ||
     !selection.every(slug => /^[a-z0-9][a-z0-9-]*$/.test(slug)) ||
     selection.length > 1 && (new Set(selection).size !== selection.length || selection.includes('all'))) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
-if (values.mode === 'inspect' && (values.article === 'all' || selection.length !== 1)) fail('ARGUMENT_INVALID', 'Select one explicit article for inspection.');
+if (values.mode === 'inspect' && values.article === 'all') fail('ARGUMENT_INVALID', 'Select explicit articles for inspection.');
 const work = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-sync-'));
 const output = path.resolve(values.output ?? path.join(work, 'output'));
 const sourceRoot = path.resolve(values['source-root']);
