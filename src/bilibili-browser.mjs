@@ -432,10 +432,11 @@ export class BilibiliEditor {
       if (!value) return;
       let url;
       try { url = new URL(value, entry.publicUrl); } catch { return; }
+      if (url.protocol === 'http:' && (url.hostname === 'member.bilibili.com' || url.hostname === 'www.bilibili.com')) url.protocol = 'https:';
       const editorHost = url.origin === 'https://member.bilibili.com' || url.origin === 'https://www.bilibili.com';
       if (!editorHost || !/^\/(?:platform\/upload\/text(?:\/[^/?#]+)?|read\/editor\/?|york\/read-editor|opus\/(?:edit|editor)(?:\/[^/?#]+)?)$/.test(url.pathname)) return;
       const query = new URLSearchParams();
-      for (const key of ['aid', 'article_id', 'opus_id', 'dynamic_id', 'type', 'draft_id']) {
+      for (const key of ['aid', 'id', 'article_id', 'opus_id', 'dynamic_id', 'dyn_id', 'type', 'draft_id', 'mode', 'from', 'source']) {
         const value = url.searchParams.get(key);
         if (value && /^[0-9a-z_-]{1,35}$/i.test(value)) query.set(key, value);
       }
@@ -450,11 +451,21 @@ export class BilibiliEditor {
       if (!response?.ok()) fail('PUBLISHED_READ_UNCONFIRMED', 'The public editor link cannot be inspected.');
       const owner = await page.evaluate(() => String(window.__INITIAL_STATE__?.detail?.basic?.uid ?? window.__INITIAL_STATE__?.readInfo?.author?.mid ?? ''));
       if (owner !== authorMid) fail('AUTHOR_MISMATCH', 'The public article belongs to another author.');
-      const rows = (await this.ownedInventory('article')).filter(item => item.title === title
-        && (opusPublicationUrl({ data: item }) === entry.publicUrl || item.view_url === entry.publicUrl));
+      const rows = (await this.ownedInventory('article')).filter(item => item.title === title);
       if (rows.length === 1) {
-        observe(rows[0].edit_url);
-        if (editUrl) return { managementRows: rows.length, editUrl };
+        const row = rows[0];
+        observe(row.edit_url);
+        if (editUrl) {
+          let viewUrl;
+          try {
+            const view = new URL(row.view_url, entry.publicUrl);
+            if (['http:', 'https:'].includes(view.protocol) && view.hostname === 'www.bilibili.com' && !view.username && !view.password && !view.port) {
+              const candidate = 'https://www.bilibili.com' + view.pathname;
+              if (publicBilibiliUrl(candidate)) viewUrl = candidate;
+            }
+          } catch {}
+          return { managementRows: rows.length, editUrl, ...(viewUrl ? { viewUrl } : {}) };
+        }
       }
       const menu = page.locator('.opus-module-author__more .opus-more__btn').filter({ visible: true });
       const menuCount = await menu.count();
