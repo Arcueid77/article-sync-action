@@ -372,8 +372,18 @@ export class BilibiliEditor {
       if (owner !== authorMid) fail('AUTHOR_MISMATCH', 'Cannot confirm the published article author.');
       const title = page.locator('h1.title,.opus-module-title');
       if (await title.count() !== 1) fail('PUBLISHED_READ_UNCONFIRMED', 'Cannot confirm the public title.');
-      await holder.locator('img').evaluateAll(images => Promise.all(images.map(image => image.decode().catch(() => {}))));
-      return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded: await holder.locator('img').evaluateAll(images => images.every(image => image.complete && image.naturalWidth > 0)) };
+      const images = holder.locator('img');
+      for (const image of await images.all()) await image.scrollIntoViewIfNeeded({ timeout: 3500 }).catch(() => {});
+      const imagesLoaded = await images.evaluateAll(async nodes => {
+        await Promise.all(nodes.filter(image => !image.complete).map(image => new Promise(resolve => {
+          const done = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(done, 12000);
+          image.addEventListener('load', done, { once: true });
+          image.addEventListener('error', done, { once: true });
+        })));
+        return nodes.every(image => image.complete && image.naturalWidth > 0);
+      });
+      return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded };
     } finally { await page.close(); }
   }
   async inspectPublishedEditing(entry, authorMid) {

@@ -25,7 +25,15 @@ test('a gray code mark retains its nested authored emphasis', () => {
   const expected = '<p><strong><span style="background-color: rgb(241, 242, 243)">LastExit</span></strong></p>';
   const actual = '<p><span style="background: linear-gradient(transparent 50%, var(--Ga1) 50%);"><strong data-eva3-scoped>LastExit</strong></span></p>';
   assert.equal(compareBilibiliArticle({ title, html: expected }, { title, html: actual }).ok, true);
+  const publicMark = '<p><strong style="background:linear-gradient(transparent 50%, var(--Ga1, #F1F2F3) 50%);color:;">LastExit</strong></p>';
+  assert.equal(compareBilibiliArticle({ title, html: expected }, { title, html: publicMark }).ok, true);
   assert.equal(compareBilibiliArticle({ title, html: expected }, { title, html: actual.replace(/<\/?strong[^>]*>/g, '') }).ok, false);
+});
+
+test('public Bilibili responsive image addresses preserve their native CDN identity', () => {
+  const source = '//i0.hdslb.com/bfs/new_dyn/fixture.png@1192w.webp';
+  assert.equal(bilibiliImageUrl(source), 'https://i0.hdslb.com/bfs/new_dyn/fixture.png');
+  assert.equal(bilibiliImageUrl('//external.example/bfs/new_dyn/fixture.png'), null);
 });
 
 test('Bilibili rendering keeps adjacent lists separate and keeps one authored navigation link', () => {

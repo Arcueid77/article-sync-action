@@ -12,7 +12,7 @@ export function publicBilibiliUrl(value) {
 }
 export function bilibiliImageUrl(value) {
   try {
-    const u = new URL(value);
+    const u = new URL(typeof value === 'string' && value.startsWith('//') ? 'https:' + value : value);
     if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.port || !['hdslb.com', 'biliimg.com'].some(host => u.hostname.endsWith('.' + host))) return null;
     const pathname = u.pathname.split('@')[0];
     if (!/^\/bfs\/(article|new_dyn|archive)\/[a-zA-Z0-9/_-]+\.(png|jpe?g|webp|gif)$/i.test(pathname)) return null;
@@ -271,9 +271,12 @@ export function normalizeBilibiliHtml(html) {
   $('.eva3-image-tools,.eva3-image-caption.is-placeholder,.eva3-image-caption[data-empty="true"]').remove();
   $('.eva3-image-caption').each((_, caption) => $(caption).replaceWith(`<figcaption>${escapeHtml($(caption).text())}</figcaption>`));
   $('img.ProseMirror-separator').filter((_, image) => !$(image).attr('src')).remove();
-  $('span[style]').each((_, span) => {
+  $('span[style],strong[style],b[style],em[style],i[style],del[style],s[style]').each((_, span) => {
     const style = $(span).attr('style');
-    if (/(?:^|;)\s*background(?:-color)?\s*:\s*(?:rgb\(\s*241\s*,\s*242\s*,\s*243\s*\)|#f1f2f3|linear-gradient\(\s*transparent\s+50%\s*,\s*var\(--Ga1(?:\s*,\s*#f1f2f3)?\)\s+50%\s*\))\s*(?:;|$)/i.test(style)) $(span).replaceWith($('<code>').attr('style', style).append($(span).contents()));
+    if (!/(?:^|;)\s*background(?:-color)?\s*:\s*(?:rgb\(\s*241\s*,\s*242\s*,\s*243\s*\)|#f1f2f3|linear-gradient\(\s*transparent\s+50%\s*,\s*var\(--Ga1(?:\s*,\s*#f1f2f3)?\)\s+50%\s*\))\s*(?:;|$)/i.test(style)) return;
+    const code = $('<code>');
+    if (span.tagName === 'span') $(span).replaceWith(code.attr('style', style).append($(span).contents()));
+    else $(span).wrap(code);
   });
   return $.html();
 }
