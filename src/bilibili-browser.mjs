@@ -66,10 +66,8 @@ export class BilibiliEditor {
     if (!response.ok() || data.code !== 0 || !data.data?.isLogin) fail('AUTH_REQUIRED', 'Log in to the dedicated Bilibili browser first.');
     if (String(data.data.mid) !== mid) fail('AUTHOR_MISMATCH', 'The Bilibili account does not match authorMid.');
   }
-  async assertNoDuplicate(title, existingDraftId) {
-    for (const kind of ['article', 'draft']) {
+  async ownedInventory(kind) {
     const found = [];
-    let complete = false;
     for (let pn = 1; pn <= 100; pn++) {
       const url = new URL(`/x/article/creative/${kind}/list`, this.accountUrl);
       url.search = new URLSearchParams({ pn: String(pn), ps: '50', group: '0', sort: 'publish_time' }).toString();
@@ -78,17 +76,40 @@ export class BilibiliEditor {
       if ([403, 412, 429].includes(response.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'Bilibili refused the inventory request.');
       if (!response.ok()) fail('ARTICLE_LIST_UNCONFIRMED', 'The owned-article inventory request failed.');
       const { articles, total } = bilibiliInventory(data, kind);
+      found.push(...articles);
+      if (found.length >= total) return found;
+      if (!articles.length) break;
+    }
+    fail('ARTICLE_LIST_UNCONFIRMED', 'The complete owned article inventory could not be checked.');
+  }
+  async assertNoDuplicate(title, existingDraftId) {
+    for (const kind of ['article', 'draft']) {
+      const articles = await this.ownedInventory(kind);
       if (articles.some(article => {
         if (article.title !== title) return false;
         const id = allocatedId({ code: 0, data: article });
         return !(kind === 'draft' && existingDraftId && id === existingDraftId);
       })) fail('UNMAPPED_EXISTING_ARTICLE', 'An owned article already has this title. Bind its ID first.');
-      found.push(...articles);
-      if (found.length >= total) { complete = true; break; }
-      if (!articles.length) break;
     }
-    if (!complete) fail('ARTICLE_LIST_UNCONFIRMED', 'The complete owned article inventory could not be checked.');
+  }
+  async inspectUncertainPublication(entry, expected, knownTitles) {
+    const articles = await this.ownedInventory('article');
+    const drafts = await this.ownedInventory('draft');
+    const exact = article => article.title === expected.title;
+    const item = article => ({
+      id: allocatedId({ code: 0, data: article }),
+      publicUrl: opusPublicationUrl({ data: article }) ?? null,
+      fields: Object.keys(article).filter(key => /^[a-z_][a-z0-9_]{0,32}$/i.test(key)).slice(0, 32),
+    });
+    const matches = articles.filter(exact).map(item);
+    const matchingDrafts = drafts.filter(exact).map(item);
+    const covered = knownTitles.filter(title => articles.some(article => article.title === title)).length;
+    let draftValidation, previewCode;
+    if (!matches.length && matchingDrafts.length === 1 && matchingDrafts[0].id === entry.id) {
+      try { draftValidation = compareBilibiliArticle(expected, await this.readDraft(entry.id)); }
+      catch (error) { previewCode = error.code ?? 'SAVED_DRAFT_UNCONFIRMED'; }
     }
+    return { matches, matchingDrafts, publicInventory: { covered, expected: knownTitles.length }, ...(draftValidation ? { draftValidation } : {}), ...(previewCode ? { previewCode } : {}) };
   }
   async controls(page) {
     if (/passport\.bilibili\.com/.test(page.url())) fail('AUTH_REQUIRED', 'Bilibili redirected to login.');
@@ -373,11 +394,12 @@ export class BilibiliEditor {
       const title = page.locator('h1.title,.opus-module-title');
       if (await title.count() !== 1) fail('PUBLISHED_READ_UNCONFIRMED', 'Cannot confirm the public title.');
       const images = holder.locator('img');
+      await images.evaluateAll(nodes => { for (const image of nodes) if (image.loading === 'lazy') image.loading = 'eager'; });
       for (const image of await images.all()) await image.scrollIntoViewIfNeeded({ timeout: 3500 }).catch(() => {});
       const imagesLoaded = await images.evaluateAll(async nodes => {
         await Promise.all(nodes.filter(image => !image.complete).map(image => new Promise(resolve => {
           const done = () => { clearTimeout(timer); resolve(); };
-          const timer = setTimeout(done, 12000);
+          const timer = setTimeout(done, 20000);
           image.addEventListener('load', done, { once: true });
           image.addEventListener('error', done, { once: true });
         })));
@@ -444,8 +466,8 @@ export class BilibiliEditor {
       }
       const submit = controls.scope.getByText(controls.modern ? '发布' : /^(?:提交文章|更新文章)$/, { exact: true }).filter({ visible: true });
       if (await submit.count() !== 1) fail('PUBLISH_FORM_UNSUPPORTED', 'The publication form needs validation before submission.');
+      let sent = false;
       if (controls.modern) {
-        let sent = false;
         await controls.page.route(opusCreateUrl, route => {
           if (route.request().method() !== 'POST') return route.fallback();
           if (sent) return route.abort();
@@ -459,8 +481,9 @@ export class BilibiliEditor {
       }, { timeout: 45_000 }).then(async response => ({ status: response.status(), ok: response.ok(), data: response.ok() ? exactJson(await response.text()) : undefined })).catch(() => null);
       // Persist the uncertainty boundary before the single native submit click.
       await onBeforeSubmit();
-      await submit.click();
+      await submit.click({ timeout: 15000 }).catch(() => {});
       const response = await completion;
+      if (!response && controls.modern && !sent) fail('PUBLISH_NOT_SENT', 'The native editor did not send the publication request.');
       if ([403, 412, 429].includes(response?.status)) fail('WEBSITE_ACCESS_RESTRICTED', 'Bilibili refused publication traffic.');
       if (!response?.ok || response.data?.code !== 0) fail('PUBLISH_OUTCOME_UNKNOWN', 'No confirmed native submission response was observed. Reconcile this ID before another submission.');
       if (controls.modern) return { publicUrl: opusPublicationUrl(response.data) };

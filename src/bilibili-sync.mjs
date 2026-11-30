@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { describeHtml, sha256, writeJson, fail } from './core.mjs';
+import { describeHtml, displayTitle, sha256, writeJson, fail } from './core.mjs';
 import { publicSourceUrl } from './source.mjs';
 import { effectiveBilibiliConfig, publishedBilibiliLinks, renderBilibiliArticle, materializeBilibiliImages, compareBilibiliArticle, comparePublishedBilibiliArticle, bilibiliImageUrl, normalizeBilibiliHtml } from './bilibili.mjs';
 
@@ -42,10 +42,20 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
         }
       }
       let published;
-      if (entry && (entry.publicUrl || ['submitting', 'review_pending', 'published'].includes(entry.stage))) published = await editor.readPublished(entry, config.authorMid);
+      let submission;
+      if (entry?.stage === 'submitting' && !entry.publicUrl && expected && (mode === 'inspect' || mode === 'reconcile')) {
+        const knownTitles = Object.entries(registry.articles).flatMap(([slug, record]) => {
+          const post = articles.get(slug);
+          return post && record.publicUrl ? [config.articles[slug]?.title ?? displayTitle(post.data, config)] : [];
+        });
+        submission = await editor.inspectUncertainPublication(entry, expected, knownTitles);
+        const candidates = submission.matches.filter(item => item.publicUrl);
+        if (candidates.length === 1) published = await editor.readPublished({ ...entry, publicUrl: candidates[0].publicUrl }, config.authorMid);
+      }
+      if (!published && entry && (entry.publicUrl || ['submitting', 'review_pending', 'published'].includes(entry.stage))) published = await editor.readPublished(entry, config.authorMid);
       const publicValidation = published && expected ? comparePublishedBilibiliArticle(expected, published) : undefined;
       if (entry && ['submitting', 'review_pending'].includes(entry.stage)) {
-        if (!publicValidation?.ok || bilibiliContentHash(expected) !== entry.renderHash) { report.articles.push({ slug, id: entry.id, status: 'review_pending', ...(publicValidation ? { validation: publicValidation } : {}) }); continue; }
+        if (!publicValidation?.ok || bilibiliContentHash(expected) !== entry.renderHash) { report.articles.push({ slug, id: entry.id, status: 'review_pending', ...(publicValidation ? { validation: publicValidation } : {}), ...(submission ? { submission } : {}) }); continue; }
         if (!readOnly || mode === 'reconcile') { entry.stage = 'published'; entry.publicUrl = published.publicUrl; await store.save(registry); }
       }
       if (publicValidation?.ok) {
@@ -86,7 +96,12 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
         await store.save(registry);
       }
       if (mode === 'draft') { report.articles.push({ slug, id: entry.id, status: 'draft_saved' }); continue; }
-      const receipt = await editor.submit(entry, expected, async () => { entry.stage = 'submitting'; await store.save(registry); });
+      let receipt;
+      try { receipt = await editor.submit(entry, expected, async () => { entry.stage = 'submitting'; await store.save(registry); }); }
+      catch (error) {
+        if (error.code === 'PUBLISH_NOT_SENT' && entry.stage === 'submitting') { entry.stage = 'draft'; await store.save(registry); }
+        throw error;
+      }
       // Persist the acknowledgement before attempting a separate public read.
       entry.stage = 'review_pending';
       if (receipt?.publicUrl) entry.publicUrl = receipt.publicUrl;
