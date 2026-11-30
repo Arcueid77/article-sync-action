@@ -3,7 +3,7 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 import { articleUrl, compareArticle, describeHtml, fail, isZhihuImage, materializeImages, normalizeText, redactImageUrls, validImageReference, writeJson } from './core.mjs';
 import { readOwnArticles } from './author-list.mjs';
-import { closeBrowser, withTimeout } from './browser-timeout.mjs';
+import { closeBrowser, logStage, withTimeout } from './browser-timeout.mjs';
 import { editorMetadata, publishedArticle } from './web.mjs';
 const evaluatePage = (page, fn, arg) => withTimeout(page.evaluate(fn, arg), 25_000, 'BROWSER_EVALUATION_TIMEOUT', 'page.evaluate');
 async function closePage(page) {
@@ -44,6 +44,9 @@ export async function readStorageState(file, serialized) {
   return state;
 }
 
+const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
+const readsOnly = route => readMethods.has(route.request().method()) ? route.fallback() : route.abort('blockedbyclient');
+
 export async function launchSession(stateFile, { headed = false, serialized, readOnly = false } = {}) {
   const storageState = await readStorageState(stateFile, serialized);
   const browser = await chromium.launch({ headless: !headed, timeout: 30_000 });
@@ -57,11 +60,7 @@ export async function launchSession(stateFile, { headed = false, serialized, rea
     }), 15_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.open');
     if (readOnly) {
       // The editor can autosave during page load, without any input from us.
-      const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
-      const routeReadsOnly = context.route(/^https?:\/\//, route => {
-        if (readMethods.has(route.request().method())) return route.fallback();
-        return route.abort('blockedbyclient');
-      });
+      const routeReadsOnly = context.route(/^https?:\/\//, readsOnly);
       await withTimeout(routeReadsOnly, 5_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.read-only');
     }
     context.setDefaultTimeout(15_000);
@@ -74,12 +73,13 @@ export async function launchSession(stateFile, { headed = false, serialized, rea
 }
 
 export class ZhihuEditor {
-  constructor(context, { urlFor = articleUrl, writerUrl = 'https://zhuanlan.zhihu.com/write', profileFor = author => `https://www.zhihu.com/people/${author}/posts`, anonymousContextFactory } = {}) {
+  constructor(context, { urlFor = articleUrl, writerUrl = 'https://zhuanlan.zhihu.com/write', profileFor = author => `https://www.zhihu.com/people/${author}/posts`, anonymousContextFactory, publishedImageRetryDelays = [10_000, 30_000] } = {}) {
     this.context = context;
     this.urlFor = urlFor;
     this.writerUrl = writerUrl;
     this.profileFor = profileFor;
     this.uploadReferences = new Map();
+    this.publishedImageRetryDelays = publishedImageRetryDelays;
     this.anonymousContextFactory = anonymousContextFactory ?? (options => this.context.browser().newContext(options));
   }
 
@@ -378,23 +378,35 @@ export class ZhihuEditor {
 
   async confirmPublished(prepared, original, outputDirectory) {
     for (let attempt = 0; attempt < 3; attempt++) {
+      const start = performance.now();
+      let retryDelay = 2000;
       const page = await this.context.newPage();
       try {
+        await withTimeout(page.route(/^https?:\/\//, readsOnly), 5_000, 'PUBLIC_VERIFY_ROUTE_TIMEOUT', 'publication.readback.route');
         const published = await this.publicArticle(page, prepared);
         const validation = compareArticle(prepared, published);
         validation.checks.metadata = sameMetadata(original, published);
         validation.ok = Object.values(validation.checks).every(Boolean);
-        if (validation.ok) { validation.checks.publicImages = await this.publicImagesLoad(published.imageUrls); validation.ok = Object.values(validation.checks).every(Boolean); }
+        if (validation.ok) {
+          validation.checks.publicImages = await this.publicImagesLoad(published.imageUrls);
+          validation.ok = Object.values(validation.checks).every(Boolean);
+        }
         await writeJson(path.join(outputDirectory, 'after.json'), published);
         await writeJson(path.join(outputDirectory, 'validation.json'), validation);
         if (validation.ok) {
           await page.screenshot({ path: path.join(outputDirectory, 'after.png') });
+          logStage({ phase: 'publication.readback', attempt: attempt + 1, event: 'verified', elapsedMs: Math.round(performance.now() - start) });
           return validation;
         }
+        logStage({ phase: 'publication.readback', attempt: attempt + 1, event: 'different', elapsedMs: Math.round(performance.now() - start) });
       } catch (error) {
+        const code = typeof error.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : 'PUBLIC_READ_FAILED';
+        logStage({ phase: 'publication.readback', attempt: attempt + 1, event: 'failed', code, elapsedMs: Math.round(performance.now() - start) });
         if (['ARTICLE_ACCESS_RESTRICTED', 'AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'COLUMN_MISMATCH', 'EDITOR_METADATA_INVALID', 'WEBSITE_ARTICLE_INVALID', 'WEBSITE_RATE_LIMITED'].includes(error.code) || attempt === 2) throw error;
+        // Newly published images can take longer to appear in the website response.
+        if (error.code === 'PUBLISHED_IMAGE_INVALID') retryDelay = this.publishedImageRetryDelays[attempt];
       } finally { await closePage(page); }
-      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 2000));
+      if (attempt < 2 && retryDelay) await new Promise(resolve => setTimeout(resolve, retryDelay));
     }
     fail('PUBLIC_VERIFY_FAILED', 'The published article did not match the blog; publication was not repeated.');
   }
@@ -540,31 +552,8 @@ export class ZhihuEditor {
       submitted = true;
       try { await page.getByRole('button', { name: '更新', exact: true }).click(); } catch { /* The click may already have submitted. Reconcile without clicking again. */ }
       try { await page.waitForURL(this.urlFor(prepared.id), { timeout: 30_000, waitUntil: 'domcontentloaded' }); } catch { /* Read-only reconciliation below. */ }
-      let validation;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const verificationPage = await this.context.newPage();
-        try {
-          const published = await this.publicArticle(verificationPage, prepared);
-          validation = compareArticle(expected, published);
-          validation.checks.metadata = sameMetadata(original, published);
-          validation.ok = Object.values(validation.checks).every(Boolean);
-          if (validation.ok) {
-            validation.checks.publicImages = await this.publicImagesLoad(published.imageUrls);
-            validation.ok = Object.values(validation.checks).every(Boolean);
-          }
-          await writeJson(path.join(outputDirectory, 'after.json'), published);
-          await writeJson(path.join(outputDirectory, 'validation.json'), validation);
-          if (validation.ok) {
-            await verificationPage.screenshot({ path: path.join(outputDirectory, 'after.png') });
-            return { status: 'updated', id: prepared.id, url: this.urlFor(prepared.id), validation, sourceHash: prepared.sourceHash };
-          }
-        } catch (error) {
-          if (['ARTICLE_ACCESS_RESTRICTED', 'AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'COLUMN_MISMATCH', 'EDITOR_METADATA_INVALID', 'WEBSITE_ARTICLE_INVALID', 'WEBSITE_RATE_LIMITED'].includes(error.code)) throw error;
-          if (attempt === 2) throw error;
-        } finally { await closePage(verificationPage); }
-        await new Promise(resolve => setTimeout(resolve, 2000));
-      }
-      fail('PUBLIC_VERIFY_FAILED', 'Published content or metadata did not match the source; the update was not submitted again.');
+      const validation = await this.confirmPublished(expected, original, outputDirectory);
+      return { status: 'updated', id: prepared.id, url: this.urlFor(prepared.id), validation, sourceHash: prepared.sourceHash };
     } catch (error) {
       const failure = { status: 'failed', code: error.code ?? (submitted ? 'WRITE_OUTCOME_UNKNOWN' : 'BROWSER_FAILED'), submitted, draftChanged, editorAccessible, id: prepared.id, sourceHash: prepared.sourceHash };
       if (error.validation) failure.validation = error.validation;
