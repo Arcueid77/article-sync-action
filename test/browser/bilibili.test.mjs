@@ -85,6 +85,10 @@ async function modernFixture(t, options = {}) {
   const context = await browser.newContext();
   t.after(() => browser.close());
   await context.route('https://article.biliimg.com/**', route => route.fulfill({ contentType: 'image/png', body: png }));
+  await context.route('https://api.bilibili.com/x/dynamic/feed/create/opus', route => {
+    state.submits++;
+    return route.fulfill({ headers: { 'access-control-allow-origin': 'https://member.bilibili.com' }, json: { code: 0, data: { opus_id: '1234567890123456789' } } });
+  });
   await context.route('https://member.bilibili.com/**', async route => {
     const request = route.request(), url = new URL(request.url());
     const json = value => route.fulfill({ json: value });
@@ -96,11 +100,11 @@ async function modernFixture(t, options = {}) {
     }
     if (url.pathname === '/upload') { state.uploads++; return json({ code: 0, data: { image_url: cdn } }); }
     if (url.pathname === '/external-import') { state.externalImports++; return json({ code: 0 }); }
-    if (url.pathname === '/x/dynamic/feed/create/dyn') { state.submits++; return json({ code: 0 }); }
     if (url.pathname === '/platform/upload/text/new-edit') return route.fulfill({ contentType: 'text/html', body: '<iframe style="width:900px;height:850px" src="/york/read-editor?aid=42"></iframe>' });
     if (url.pathname === '/york/read-editor') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><style>[contenteditable="true"]{min-height:200px}</style>
       <textarea placeholder="请输入标题"></textarea><div class="ProseMirror" contenteditable="true"></div><div class="ProseMirror" contenteditable="false">预览</div>
       <eva3-toolbar-image>图片</eva3-toolbar-image><button id="save">保存为草稿</button><button id="publish">发布</button>
+      <div><span>可见范围</span><button>${options.private ? '仅自己可见' : '公开'}</button></div>
       <script>
       const body=document.querySelector('[contenteditable="true"]'),title=document.querySelector('textarea');
       setTimeout(async()=>{const {data}=await (await fetch('/x/dynamic/feed/article/draft/view?article_id=42')).json();title.value=data.draft.title;body.innerHTML=${JSON.stringify(state.html)};},80);
@@ -125,7 +129,11 @@ async function modernFixture(t, options = {}) {
         document.execCommand('insertHTML',false,parsed.body.innerHTML);
       });
       save.onclick=()=>fetch('/x/dynamic/feed/article/draft/add',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:title.value,html:body.innerHTML})});
-      publish.onclick=()=>{fetch('/x/dynamic/feed/create/dyn',{method:'POST'}).catch(()=>{});};
+      publish.onclick=()=>{
+        const send=()=>fetch('https://api.bilibili.com/x/dynamic/feed/create/opus',{method:'POST'}).catch(()=>{});
+        send();
+        if (${Boolean(options.doubleSend)}) send();
+      };
       document.querySelector('eva3-toolbar-image').onclick=()=>{
         const input=document.createElement('input');input.type='file';input.accept='image/*';input.hidden=true;document.body.append(input);
         input.onchange=async()=>{const data=new FormData();data.append('file',input.files[0]);const result=await(await fetch('/upload',{method:'POST',body:data})).json();const image=document.createElement('img');image.src=result.data.image_url;body.append(image);};input.click();
@@ -163,9 +171,25 @@ test('publication inspection blocks the modern editor submission before it reach
   const f = await modernFixture(t);
   const observation = await f.editor.inspectPublication('42', { title: f.state.title, html: f.state.html });
   assert.equal(observation.candidateCount, 1);
-  assert.deepEqual(observation.blockedRequests, [{ method: 'POST', host: 'member.bilibili.com', path: '/x/dynamic/feed/create/dyn' }]);
+  assert.deepEqual(observation.blockedRequests, [{ method: 'POST', host: 'api.bilibili.com', path: '/x/dynamic/feed/create/opus' }]);
+  assert.deepEqual(observation.audience, ['公开']);
   assert.equal(f.state.submits, 0);
   assert.equal(f.state.saves, 0);
+});
+
+test('the modern editor requires the public audience and waits for one opus receipt', async t => {
+  const privateDraft = await modernFixture(t, { private: true });
+  await assert.rejects(privateDraft.editor.submit({ id: '42' }, { title: privateDraft.state.title, html: privateDraft.state.html }, () => assert.fail('Private draft was marked submitting')), { code: 'PUBLISH_AUDIENCE_UNCONFIRMED' });
+  assert.equal(privateDraft.state.submits, 0);
+  const f = await modernFixture(t, { doubleSend: true });
+  let marked = 0;
+  const receipt = await f.editor.submit({ id: '42' }, { title: f.state.title, html: f.state.html }, () => {
+    assert.equal(f.state.submits, 0);
+    marked++;
+  });
+  assert.equal(marked, 1);
+  assert.equal(f.state.submits, 1);
+  assert.equal(receipt.publicUrl, 'https://www.bilibili.com/opus/1234567890123456789');
 });
 
 test('modern paste keeps a Markdown filename copyable and unlinked', async t => {

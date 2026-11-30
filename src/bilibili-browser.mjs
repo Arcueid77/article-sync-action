@@ -13,6 +13,37 @@ export function allocatedId(data) {
 
 const bodySelector = '.ql-editor[contenteditable="true"],.ProseMirror[contenteditable="true"],[contenteditable="true"][data-placeholder*="正文"]';
 const savePaths = new Set(['/x/article/creative/draft/addupdate', '/x/dynamic/feed/article/draft/add', '/draft-save']);
+const opusCreatePath = '/x/dynamic/feed/create/opus';
+const opusCreateUrl = url => url.origin === 'https://api.bilibili.com' && url.pathname === opusCreatePath;
+const publicAudiences = ['公开', '公开可见', '所有人', '所有人可见', '全部可见', '任何人可见', '全站可见', '全部用户可见'];
+const restrictedAudiences = ['仅自己', '仅自己可见', '仅粉丝可见', '粉丝可见', '互关可见', '好友可见', '私密', '仅登录用户可见'];
+
+async function publicationAudience(scope) {
+  const label = scope.getByText('可见范围', { exact: true }).filter({ visible: true });
+  if (await label.count() !== 1) return [];
+  return label.evaluate((element, choices) => {
+    for (let group = element.parentElement; group && group !== document.body; group = group.parentElement) {
+      const observed = new Set();
+      for (const item of group.querySelectorAll('*')) {
+        const text = (item.getAttribute('aria-label') || item.innerText || '').trim();
+        if (choices.includes(text) && item.getClientRects().length && getComputedStyle(item).visibility === 'visible') observed.add(text);
+      }
+      if (observed.size) return [...observed];
+    }
+    return [];
+  }, [...publicAudiences, ...restrictedAudiences]);
+}
+
+export function opusPublicationUrl(response) {
+  const data = response?.data;
+  const direct = [data?.url, data?.opus_url, data?.share_url].find(publicBilibiliUrl);
+  if (direct) return direct;
+  const ids = [data?.opus_id_str, data?.opus_id, data?.dyn_id_str, data?.dyn_id]
+    .filter(value => value !== undefined && value !== null)
+    .map(value => typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value);
+  if (!ids.length || !ids.every(value => decimalId(value) && value === ids[0])) return undefined;
+  return 'https://www.bilibili.com/opus/' + ids[0];
+}
 
 export function bilibiliInventory(data, kind) {
   if (data?.code !== 0) fail('ARTICLE_LIST_UNCONFIRMED', 'The article inventory request failed.');
@@ -35,7 +66,7 @@ export class BilibiliEditor {
     if (!response.ok() || data.code !== 0 || !data.data?.isLogin) fail('AUTH_REQUIRED', 'Log in to the dedicated Bilibili browser first.');
     if (String(data.data.mid) !== mid) fail('AUTHOR_MISMATCH', 'The Bilibili account does not match authorMid.');
   }
-  async assertNoDuplicate(title) {
+  async assertNoDuplicate(title, existingDraftId) {
     for (const kind of ['article', 'draft']) {
     const found = [];
     let complete = false;
@@ -47,7 +78,11 @@ export class BilibiliEditor {
       if ([403, 412, 429].includes(response.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'Bilibili refused the inventory request.');
       if (!response.ok()) fail('ARTICLE_LIST_UNCONFIRMED', 'The owned-article inventory request failed.');
       const { articles, total } = bilibiliInventory(data, kind);
-      if (articles.some(article => article.title === title)) fail('UNMAPPED_EXISTING_ARTICLE', 'An owned article already has this title. Bind its ID first.');
+      if (articles.some(article => {
+        if (article.title !== title) return false;
+        const id = allocatedId({ code: 0, data: article });
+        return !(kind === 'draft' && existingDraftId && id === existingDraftId);
+      })) fail('UNMAPPED_EXISTING_ARTICLE', 'An owned article already has this title. Bind its ID first.');
       found.push(...articles);
       if (found.length >= total) { complete = true; break; }
       if (!articles.length) break;
@@ -194,7 +229,8 @@ export class BilibiliEditor {
         await controls.page.waitForTimeout(1200);
       }
       const after = { editor: await visibleLabels(controls.scope), outer: controls.modern ? await visibleLabels(controls.page) : {} };
-      return { modern: controls.modern, validation, candidateCount, before, after, blockedRequests: requests };
+      const audience = controls.modern ? await publicationAudience(controls.scope) : [];
+      return { modern: controls.modern, validation, candidateCount, before, after, audience, blockedRequests: requests };
     } finally {
       await controls.page.close();
       await this.context.unroute('**/*', block);
@@ -340,14 +376,32 @@ export class BilibiliEditor {
     const controls = await this.open(entry.id);
     try {
       if (!compareBilibiliArticle(prepared, await this.snapshot(controls)).ok) fail('SAVED_DRAFT_MISMATCH', 'Draft content changed before publication.');
-      const submit = controls.page.getByText(/^(?:提交文章|更新文章)$/, { exact: true });
+      if (controls.modern) {
+        if (entry.publicUrl) fail('PUBLISH_FORM_UNSUPPORTED', 'A published modern article requires a validated update form.');
+        const audience = await publicationAudience(controls.scope);
+        if (audience.length !== 1 || !publicAudiences.includes(audience[0])) fail('PUBLISH_AUDIENCE_UNCONFIRMED', 'The editor must show one public audience before submitting.');
+      }
+      const submit = controls.scope.getByText(controls.modern ? '发布' : /^(?:提交文章|更新文章)$/, { exact: true }).filter({ visible: true });
       if (await submit.count() !== 1) fail('PUBLISH_FORM_UNSUPPORTED', 'The publication form needs validation before submission.');
-      const completion = controls.page.waitForResponse(response => response.request().method() === 'POST' && /^\/x\/article\/creative\/article\/(?:add|addupdate|submit)$/.test(new URL(response.url()).pathname), { timeout: 45_000 }).then(async response => ({ ok: response.ok(), data: exactJson(await response.text()) })).catch(() => null);
+      if (controls.modern) {
+        let sent = false;
+        await controls.page.route(opusCreateUrl, route => {
+          if (route.request().method() !== 'POST') return route.fallback();
+          if (sent) return route.abort();
+          sent = true;
+          return route.fallback();
+        });
+      }
+      const completion = controls.page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return response.request().method() === 'POST' && (controls.modern ? opusCreateUrl(url) : /^\/x\/article\/creative\/article\/(?:add|addupdate|submit)$/.test(url.pathname));
+      }, { timeout: 45_000 }).then(async response => ({ ok: response.ok(), data: exactJson(await response.text()) })).catch(() => null);
       // Persist the uncertainty boundary before the single native submit click.
       await onBeforeSubmit();
       await submit.click();
       const response = await completion;
       if (!response?.ok || response.data?.code !== 0) fail('PUBLISH_OUTCOME_UNKNOWN', 'No confirmed native submission response was observed. Reconcile this ID before another submission.');
+      if (controls.modern) return { publicUrl: opusPublicationUrl(response.data) };
       const id = allocatedId(response.data);
       if (id && id !== entry.id) fail('REGISTRY_CONFLICT', 'The publication response targets another ID.');
     } finally { await controls.page.close(); }

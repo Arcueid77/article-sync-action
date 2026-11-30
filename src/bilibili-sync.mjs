@@ -50,6 +50,7 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
         }
         report.articles.push({ slug, id: entry.id, status: validation.ok ? 'draft_current' : 'different', validation }); continue;
       }
+      if (mode === 'apply' && entry?.stage === 'draft' && !entry.publicUrl) await editor.assertNoDuplicate(prepared.title, entry.id);
       if (!entry) {
         await editor.assertNoDuplicate(prepared.title);
         entry = registry.articles[slug] = { id: null, stage: 'allocating', sourceUrl: publicSourceUrl(config, slug), sourceHash: prepared.sourceHash, sourceCommit, images: {} };
@@ -57,16 +58,21 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
         await editor.createDraft(prepared, async id => { entry.id = id; entry.stage = 'draft'; await store.save(registry); });
         if (!entry.id) fail('CREATE_OUTCOME_UNKNOWN', 'The draft ID was not persisted.');
       } else { registry.articles[slug] = entry; await store.save(registry); }
-      // Before any editor mutation, persist the stage so a failed run resumes the same ID.
-      entry.stage = 'draft'; await store.save(registry);
-      expected = await editor.writeDraft(prepared, item.assets, entry, async (hash, url) => { entry.images ??= {}; entry.images[hash] = url; await store.save(registry); }, directory);
-      Object.assign(entry, { stage: 'draft', sourceHash: prepared.sourceHash, sourceCommit, renderHash: bilibiliContentHash(expected) });
-      await store.save(registry);
+      const savedCurrent = mode === 'apply' && expected && entry.stage === 'draft' && entry.sourceHash === prepared.sourceHash && entry.renderHash === bilibiliContentHash(expected);
+      if (!savedCurrent) {
+        // Before any editor mutation, persist the stage so a failed run resumes the same ID.
+        entry.stage = 'draft'; await store.save(registry);
+        expected = await editor.writeDraft(prepared, item.assets, entry, async (hash, url) => { entry.images ??= {}; entry.images[hash] = url; await store.save(registry); }, directory);
+        Object.assign(entry, { stage: 'draft', sourceHash: prepared.sourceHash, sourceCommit, renderHash: bilibiliContentHash(expected) });
+        await store.save(registry);
+      }
       if (mode === 'draft') { report.articles.push({ slug, id: entry.id, status: 'draft_saved' }); continue; }
-      await editor.submit(entry, expected, async () => { entry.stage = 'submitting'; await store.save(registry); });
+      const receipt = await editor.submit(entry, expected, async () => { entry.stage = 'submitting'; await store.save(registry); });
       // A submit click is never treated as publication evidence. A later run reads the public body.
-      entry.stage = 'review_pending'; await store.save(registry);
-      report.articles.push({ slug, id: entry.id, status: 'review_pending' });
+      entry.stage = 'review_pending';
+      if (receipt?.publicUrl) entry.publicUrl = receipt.publicUrl;
+      await store.save(registry);
+      report.articles.push({ slug, id: entry.id, status: 'review_pending', ...(entry.publicUrl ? { publicUrl: entry.publicUrl } : {}) });
     } catch (error) {
       report.articles.push({ slug, id: entry?.id, status: 'failed', code: error.code ?? 'BILIBILI_SYNC_FAILED' });
       if (/^REGISTRY_/.test(error.code ?? '') || ['AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'WEBSITE_ACCESS_RESTRICTED', 'ARTICLE_LIST_UNCONFIRMED'].includes(error.code)) break;

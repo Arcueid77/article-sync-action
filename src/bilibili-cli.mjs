@@ -68,7 +68,7 @@ try {
   else {
     const stateFile = values['state-file'] ?? process.env.BILIBILI_STORAGE_STATE_FILE;
     if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Bilibili storage state is required.');
-    const serviceWorkers = values.mode === 'inspect' ? 'block' : undefined;
+    const serviceWorkers = ['inspect', 'apply'].includes(values.mode) ? 'block' : undefined;
     session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili', serialized: serialized || undefined, serviceWorkers });
     if (values.mode === 'inspect') await session.context.routeWebSocket('**/*', route => route.close());
     await synchronizeBilibili({ config, registry, store, articles, items, mode: values.mode, editor: new BilibiliEditor(session.context), output, sourceCommit, report });
