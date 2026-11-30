@@ -37,6 +37,13 @@ export function validateBilibiliConfig(config) {
     if (entry.published && (!entry.id || !publicBilibiliUrl(entry.publicUrl))) fail('CONFIG_INVALID', 'Published articles need their verified Bilibili ID and public URL.');
     if (entry.publicUrl !== undefined && !publicBilibiliUrl(entry.publicUrl)) fail('CONFIG_INVALID', 'Invalid Bilibili public URL.');
     if (entry.title !== undefined && (typeof entry.title !== 'string' || !entry.title.trim())) fail('CONFIG_INVALID', 'A title override must be nonempty.');
+    if (entry.plainLinks !== undefined && (!Array.isArray(entry.plainLinks) || entry.plainLinks.some(value => {
+      if (typeof value !== 'string') return true;
+      try {
+        const url = new URL(value);
+        return !['https:', 'http:'].includes(url.protocol) || Boolean(url.username || url.password);
+      } catch { return true; }
+    }))) fail('CONFIG_INVALID', 'Plain links must be explicit HTTP addresses without credentials.');
   }
   if (!config.newArticles || typeof config.newArticles.enabled !== 'boolean' || !/^dev\/[a-z0-9-]+$/.test(config.newArticles.stateBranch ?? '') || !/^[a-z][a-z0-9-]*\.json$/.test(config.newArticles.stateFile ?? '')) fail('CONFIG_INVALID', 'A dedicated Bilibili state branch and JSON filename are required.');
   return config;
@@ -138,6 +145,15 @@ export function renderBilibiliArticle(article, config, articles, { legacyNavigat
   });
   $('ul').each((_, list) => { if ($(list).next().is('ul')) $(list).after('<hr>'); });
   if (!binding?.sourceUrl) $.root().append(`<hr><p>原文：<a href="${escapeHtml(publicSourceUrl(config, article.slug))}">博客原文</a></p>`);
+  if (binding?.plainLinks?.length) {
+    const plainLinks = new Set(binding.plainLinks);
+    $('a[href]').each((_, element) => {
+      const link = $(element), href = link.attr('href');
+      if (!plainLinks.has(href)) return;
+      const address = $('<span>').attr('style', 'background-color: rgb(241, 242, 243)').text(href);
+      link.replaceWith($('<span>').append(link.contents()).append('（', address, '）'));
+    });
+  }
   return { ...prepared, html: $.html(), authorMid: config.authorMid, url: binding?.publicUrl, notices: prepared.notices.map(value => value.replaceAll('Zhihu', 'Bilibili')) };
 }
 
@@ -208,6 +224,7 @@ export function comparePublishedBilibiliArticle(expected, actual) {
   const httpUrl = value => {
     try {
       const url = new URL(value);
+      if (publicBilibiliUrl(url.origin + url.pathname)) url.searchParams.delete('spm_id_from');
       return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : null;
     } catch { return null; }
   };
@@ -222,6 +239,11 @@ export function comparePublishedBilibiliArticle(expected, actual) {
     if (url.origin === 'https://www.bilibili.com' && url.pathname === '/york/link-middle-page' && url.searchParams.get('rid') === opusId && redirect.length === 1 && httpUrl(redirect[0])) {
       page(element).attr('href', redirect[0]);
     }
+  });
+  page('a[href]').each((_, element) => {
+    const href = page(element).attr('href');
+    const canonical = httpUrl(href);
+    if (canonical && publicBilibiliUrl(canonical)) page(element).attr('href', canonical);
   });
   const wanted = source('a[href]').toArray().map(element => ({ element, url: httpUrl(source(element).attr('href')) }));
   const destinations = new Set(wanted.map(link => link.url).filter(Boolean));

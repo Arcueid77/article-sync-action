@@ -376,6 +376,53 @@ export class BilibiliEditor {
       return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded: await holder.locator('img').evaluateAll(images => images.every(image => image.complete && image.naturalWidth > 0)) };
     } finally { await page.close(); }
   }
+  async inspectPublishedEditing(entry, authorMid) {
+    if (!publicBilibiliUrl(entry.publicUrl)) fail('PUBLISHED_READ_UNCONFIRMED', 'Inspect a verified public article URL.');
+    const page = await this.context.newPage();
+    let editUrl;
+    const observe = value => {
+      if (!value) return;
+      let url;
+      try { url = new URL(value, entry.publicUrl); } catch { return; }
+      const editorHost = url.origin === 'https://member.bilibili.com' || url.origin === 'https://www.bilibili.com';
+      if (!editorHost || !/^\/(?:platform\/upload\/text(?:\/[^/?#]+)?|read\/editor\/?|york\/read-editor)$/.test(url.pathname)) return;
+      const query = new URLSearchParams();
+      for (const key of ['aid', 'article_id', 'opus_id', 'dynamic_id', 'type', 'draft_id']) {
+        const value = url.searchParams.get(key);
+        if (value && /^[0-9a-z_-]{1,35}$/i.test(value)) query.set(key, value);
+      }
+      editUrl = url.origin + url.pathname + (query.size ? '?' + query : '');
+    };
+    const block = async route => {
+      if (route.request().resourceType() === 'document') observe(route.request().url());
+      await route.abort();
+    };
+    try {
+      const response = await page.goto(entry.publicUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      if (!response?.ok()) fail('PUBLISHED_READ_UNCONFIRMED', 'The public editor link cannot be inspected.');
+      const owner = await page.evaluate(() => String(window.__INITIAL_STATE__?.detail?.basic?.uid ?? window.__INITIAL_STATE__?.readInfo?.author?.mid ?? ''));
+      if (owner !== authorMid) fail('AUTHOR_MISMATCH', 'The public article belongs to another author.');
+      const menu = page.locator('.opus-module-author__more .opus-more__btn').filter({ visible: true });
+      const menuCount = await menu.count();
+      if (menuCount !== 1) return { menuCount, editCount: 0 };
+      await this.context.route('**/*', block);
+      const edit = page.getByText(/^(?:编辑|编辑稿件|编辑内容|修改稿件|编辑文章)$/, { exact: true }).filter({ visible: true });
+      await menu.hover();
+      if (!await edit.count()) await menu.click({ timeout: 5000 });
+      const editCount = await edit.count();
+      if (editCount !== 1) return { menuCount, editCount };
+      const href = await edit.evaluate(node => node.closest('a[href]')?.getAttribute('href'));
+      observe(href);
+      if (!editUrl) {
+        await edit.click({ timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(1000);
+      }
+      return { menuCount, editCount, ...(editUrl ? { editUrl } : {}) };
+    } finally {
+      await page.close();
+      await this.context.unroute('**/*', block);
+    }
+  }
   async submit(entry, prepared, onBeforeSubmit) {
     const controls = await this.open(entry.id);
     try {

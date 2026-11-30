@@ -50,6 +50,17 @@ test('an unpublished immediate neighbor is not replaced with a different chapter
   assert.doesNotMatch(prepared.html, /bilibili\.com\/opus\/4200/);
 });
 
+test('a stripped external link retains its label and address as visible copyable text', () => {
+  const c = config(), source = article();
+  c.articles.intro.plainLinks = ['https://example.com/'];
+  const prepared = renderBilibiliArticle(source, validateBilibiliConfig(c), new Map([[source.slug, source]]));
+  assert.match(prepared.html, /链接（<span[^>]*>https:\/\/example\.com\/<\/span>）/);
+  assert.doesNotMatch(prepared.html, /href="https:\/\/example\.com\/"/);
+  assert.match(prepared.html, /href="https:\/\/example\.com\/b"/);
+  c.articles.intro.plainLinks = ['file:///secret'];
+  assert.throws(() => validateBilibiliConfig(c), { code: 'CONFIG_INVALID' });
+});
+
 test('Bilibili configuration, owner and stable URL boundaries are explicit', () => {
   assert.doesNotThrow(() => validateBilibiliConfig(config()));
   for (const bad of [{ authorMid: 12345 }, { platform: 'zhihu' }, { articles: { intro: { enabled: true, published: true, id: '42', publicUrl: 'https://evil.example/opus/42' } } }]) assert.throws(() => validateBilibiliConfig({ ...config(), ...bad }));
@@ -227,6 +238,14 @@ test('public opus verification accounts for known controls and display-only exte
   assert.deepEqual(compare(html).plainLinks, ['https://blog.example/post']);
   assert.equal(compare(html.replace('blog.example/post', 'blog.example/unrelated')).ok, false);
   assert.equal(compare(html.replace('literal', 'different')).ok, false);
+});
+
+test('Bilibili adds analytics to Opus links without changing the destination', () => {
+  const target = 'https://www.bilibili.com/opus/41';
+  const expected = { title: '顺序', html: `<p><a href="${target}">上一篇</a></p>` };
+  const actual = { ...expected, publicUrl: 'https://www.bilibili.com/opus/42', html: `<p><a href="${target}?spm_id_from=333.1369.0.0">上一篇</a></p>` };
+  assert.equal(comparePublishedBilibiliArticle(expected, actual).ok, true);
+  assert.equal(comparePublishedBilibiliArticle(expected, { ...actual, html: actual.html.replace('/opus/41', '/opus/44') }).ok, false);
 });
 
 test('uncertain allocation and submit outcomes never create or submit twice', async () => {

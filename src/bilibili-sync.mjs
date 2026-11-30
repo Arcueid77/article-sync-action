@@ -53,7 +53,8 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
           registry.articles[slug] = { ...entry, stage: 'published', publicUrl: published.publicUrl, sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(expected), sourceCommit, renderedLinks };
           await store.save(registry);
         }
-        report.articles.push({ slug, id: entry.id, status: 'already_current', publicUrl: published.publicUrl, validation: publicValidation }); continue;
+        const editing = mode === 'inspect' ? await editor.inspectPublishedEditing(entry, config.authorMid) : undefined;
+        report.articles.push({ slug, id: entry.id, status: 'already_current', publicUrl: published.publicUrl, validation: publicValidation, ...(editing ? { editing } : {}) }); continue;
       }
       if (mode === 'reconcile') fail('PUBLICATION_NOT_CONFIRMED', 'No matching public publication can be recorded.');
       if (readOnly) {
