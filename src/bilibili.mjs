@@ -54,7 +54,9 @@ export function validateBilibiliRegistry(registry, config) {
     if (entry.publicUrl !== undefined && !publicBilibiliUrl(entry.publicUrl)) fail('REGISTRY_INVALID', 'Invalid public URL.');
     if (entry.stage === 'published' && !entry.publicUrl) fail('REGISTRY_INVALID', 'Published state requires a verified public URL.');
     if (['sourceHash', 'sourceCommit', 'renderHash'].some(key => entry[key] !== undefined && !new RegExp(key === 'sourceCommit' ? '^[a-f0-9]{40}$' : '^[a-f0-9]{64}$').test(entry[key]))) fail('REGISTRY_INVALID', 'Invalid revision or content hash.');
-    if (Object.keys(entry).some(key => !['id', 'stage', 'sourceUrl', 'sourceHash', 'sourceCommit', 'renderHash', 'publicUrl', 'images'].includes(key))) fail('REGISTRY_INVALID', 'Unexpected registry field.');
+    if (Object.keys(entry).some(key => !['id', 'stage', 'sourceUrl', 'sourceHash', 'sourceCommit', 'renderHash', 'publicUrl', 'images', 'renderedLinks'].includes(key))) fail('REGISTRY_INVALID', 'Unexpected registry field.');
+    if (entry.renderedLinks !== undefined && (!entry.renderedLinks || typeof entry.renderedLinks !== 'object' || Array.isArray(entry.renderedLinks)
+        || Object.entries(entry.renderedLinks).some(([slug, url]) => !/^[a-z0-9][a-z0-9-]*$/.test(slug) || !publicBilibiliUrl(url)))) fail('REGISTRY_INVALID', 'Invalid links from the saved Bilibili rendering.');
     if (entry.images && (typeof entry.images !== 'object' || Array.isArray(entry.images) || Object.entries(entry.images).some(([hash, url]) => !/^[a-f0-9]{64}$/.test(hash) || bilibiliImageUrl(url) !== url))) fail('REGISTRY_INVALID', 'Image records must contain stable Bilibili CDN URLs only.');
     if (config.articles[slug]?.id && config.articles[slug].id !== entry.id) fail('REGISTRY_CONFLICT', 'Configured article ID conflicts with the registry.');
     if (entry.id && Object.entries(config.articles).some(([other, binding]) => other !== slug && binding.id === entry.id)) fail('REGISTRY_CONFLICT', 'An ID is assigned to another source article.');
@@ -62,7 +64,7 @@ export function validateBilibiliRegistry(registry, config) {
   return registry;
 }
 
-export function effectiveBilibiliConfig(config, registry, articles) {
+export function effectiveBilibiliConfig(config, registry, articles, renderedLinks) {
   const result = structuredClone(config);
   for (const [slug, entry] of Object.entries(registry.articles)) {
     if (config.articles[slug]?.enabled === false) continue;
@@ -71,7 +73,18 @@ export function effectiveBilibiliConfig(config, registry, articles) {
   if (config.newArticles.enabled) for (const [slug, article] of articles) {
     if (!result.articles[slug] && !article.data.draft && article.data.bilibili !== false) result.articles[slug] = { enabled: true, published: false };
   }
+  if (renderedLinks) for (const [slug, entry] of Object.entries(result.articles)) {
+    const url = Object.hasOwn(renderedLinks, slug) ? renderedLinks[slug] : undefined;
+    entry.published = Boolean(url);
+    if (url) entry.publicUrl = url; else delete entry.publicUrl;
+  }
   return result;
+}
+
+export function publishedBilibiliLinks(config) {
+  return Object.fromEntries(Object.entries(config.articles)
+    .filter(([, entry]) => entry.published && entry.publicUrl)
+    .map(([slug, entry]) => [slug, entry.publicUrl]));
 }
 
 function rewriteBilibiliLink(href, config, articles) {

@@ -23,8 +23,11 @@ const { values } = parseArgs({ options: {
   output: { type: 'string' }, cache: { type: 'string' }, 'state-file': { type: 'string' }, registry: { type: 'string' },
   'expected-sha': { type: 'string' }, headed: { type: 'boolean', default: false },
 } });
-if (!['plan', 'verify', 'draft', 'inspect', 'apply', 'reconcile'].includes(values.mode) || values.article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(values.article)) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
-if (['inspect', 'reconcile'].includes(values.mode) && values.article === 'all') fail('ARGUMENT_INVALID', 'Select one explicit article for this mode.');
+const selection = values.article.split(',');
+if (!['plan', 'verify', 'draft', 'inspect', 'apply', 'reconcile'].includes(values.mode) ||
+    !selection.every(slug => /^[a-z0-9][a-z0-9-]*$/.test(slug)) ||
+    selection.length > 1 && (new Set(selection).size !== selection.length || selection.includes('all'))) fail('ARGUMENT_INVALID', 'Invalid Bilibili mode or article selection.');
+if (values.mode === 'inspect' && (values.article === 'all' || selection.length !== 1)) fail('ARGUMENT_INVALID', 'Select one explicit article for inspection.');
 const work = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-sync-'));
 const output = path.resolve(values.output ?? path.join(work, 'output'));
 const sourceRoot = path.resolve(values['source-root']);
@@ -46,7 +49,7 @@ try {
   const store = values.mode !== 'plan' && token && process.env.GITHUB_REPOSITORY ? new GitHubRegistry(config, { ...validation, repository: process.env.GITHUB_REPOSITORY, token }) : new FileRegistry(values.registry, config, validation);
   registry = await store.load();
   const effective = effectiveBilibiliConfig(config, registry, articles);
-  const slugs = values.article === 'all' ? Object.keys(effective.articles).filter(slug => effective.articles[slug].enabled && articles.has(slug)) : [values.article];
+  const slugs = values.article === 'all' ? Object.keys(effective.articles).filter(slug => effective.articles[slug].enabled && articles.has(slug)) : selection;
   if (!slugs.length) fail('MAPPING_REQUIRED', 'No Bilibili articles selected.');
   const items = [];
   for (const slug of slugs) {

@@ -395,11 +395,12 @@ export class BilibiliEditor {
       const completion = controls.page.waitForResponse(response => {
         const url = new URL(response.url());
         return response.request().method() === 'POST' && (controls.modern ? opusCreateUrl(url) : /^\/x\/article\/creative\/article\/(?:add|addupdate|submit)$/.test(url.pathname));
-      }, { timeout: 45_000 }).then(async response => ({ ok: response.ok(), data: exactJson(await response.text()) })).catch(() => null);
+      }, { timeout: 45_000 }).then(async response => ({ status: response.status(), ok: response.ok(), data: response.ok() ? exactJson(await response.text()) : undefined })).catch(() => null);
       // Persist the uncertainty boundary before the single native submit click.
       await onBeforeSubmit();
       await submit.click();
       const response = await completion;
+      if ([403, 412, 429].includes(response?.status)) fail('WEBSITE_ACCESS_RESTRICTED', 'Bilibili refused publication traffic.');
       if (!response?.ok || response.data?.code !== 0) fail('PUBLISH_OUTCOME_UNKNOWN', 'No confirmed native submission response was observed. Reconcile this ID before another submission.');
       if (controls.modern) return { publicUrl: opusPublicationUrl(response.data) };
       const id = allocatedId(response.data);

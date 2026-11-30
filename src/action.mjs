@@ -11,7 +11,8 @@ export function actionInputs(env = process.env) {
   const mode = env.SYNC_MODE || 'plan';
   if (!['plan', 'verify', 'apply', ...(platform === 'bilibili' ? ['draft', 'inspect', 'reconcile'] : [])].includes(mode)) fail('ARGUMENT_INVALID', 'Unsupported synchronization mode.');
   const article = env.SYNC_ARTICLE || 'all';
-  if (article !== 'all' && !/^[a-z0-9][a-z0-9-]*$/.test(article)) fail('ARGUMENT_INVALID', 'Invalid article selection.');
+  const slugs = platform === 'bilibili' ? article.split(',') : [article];
+  if (!slugs.every(slug => /^[a-z0-9][a-z0-9-]*$/.test(slug)) || slugs.length > 1 && (new Set(slugs).size !== slugs.length || slugs.includes('all'))) fail('ARGUMENT_INVALID', 'Invalid article selection.');
   const sourceRoot = path.resolve(env.GITHUB_WORKSPACE || process.cwd(), env.SYNC_SOURCE_ROOT || '.');
   const config = path.resolve(sourceRoot, env.SYNC_CONFIG || 'article-sync.json');
   if ([sourceRoot, config].some(value => /[\r\n\0]/.test(value))) fail('ARGUMENT_INVALID', 'Invalid path.');

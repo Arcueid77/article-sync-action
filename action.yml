@@ -12,7 +12,7 @@ inputs:
     description: plan (offline preview), verify, apply (publish/update), or draft, inspect and reconcile (Bilibili only).
     default: plan
   article:
-    description: A Markdown filename slug, or all.
+    description: A Markdown filename slug, all, or a comma-separated list for Bilibili.
     default: all
   source-root:
     description: Source checkout directory relative to GITHUB_WORKSPACE.

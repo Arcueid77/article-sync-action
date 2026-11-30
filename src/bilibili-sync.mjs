@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describeHtml, sha256, writeJson, fail } from './core.mjs';
 import { publicSourceUrl } from './source.mjs';
-import { effectiveBilibiliConfig, renderBilibiliArticle, materializeBilibiliImages, compareBilibiliArticle, comparePublishedBilibiliArticle, bilibiliImageUrl, normalizeBilibiliHtml } from './bilibili.mjs';
+import { effectiveBilibiliConfig, publishedBilibiliLinks, renderBilibiliArticle, materializeBilibiliImages, compareBilibiliArticle, comparePublishedBilibiliArticle, bilibiliImageUrl, normalizeBilibiliHtml } from './bilibili.mjs';
 
 export function bilibiliContentHash(article) {
   const description = describeHtml(normalizeBilibiliHtml(article.html));
@@ -17,14 +17,29 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
     const directory = path.join(output, slug);
     let entry = registry.articles[slug];
     try {
-      const effective = effectiveBilibiliConfig(config, registry, articles);
-      const prepared = renderBilibiliArticle(articles.get(slug), effective, articles);
+      const article = articles.get(slug);
+      const sameSource = mode !== 'draft' && entry && entry.sourceHash === article.sourceHash;
+      const effective = effectiveBilibiliConfig(config, registry, articles, sameSource ? entry.renderedLinks : undefined);
+      let prepared = renderBilibiliArticle(article, effective, articles);
+      let renderedLinks = publishedBilibiliLinks(effective);
       if (entry?.stage === 'allocating') fail('CREATE_OUTCOME_UNKNOWN', 'An earlier allocation has no confirmed ID. Reconcile it before creating another draft.');
       const binding = config.articles[slug];
       entry ??= binding?.id ? { id: binding.id, stage: binding.published ? 'published' : 'draft', sourceUrl: publicSourceUrl(config, slug), ...(binding.publicUrl ? { publicUrl: binding.publicUrl } : {}), images: {} } : undefined;
+      const savedImages = Object.fromEntries(item.assets.map(asset => [asset.key, entry?.images?.[asset.hash]]));
+      const materialize = content => ({ ...content, html: materializeBilibiliImages(content.html, savedImages) });
       let expected;
-      try { expected = { ...prepared, html: materializeBilibiliImages(prepared.html, Object.fromEntries(item.assets.map(asset => [asset.key, entry?.images?.[asset.hash]]))) }; }
+      try { expected = materialize(prepared); }
       catch (error) { if (error.code !== 'ASSET_NOT_UPLOADED') throw error; }
+      if (sameSource && !entry.renderedLinks && entry.renderHash && expected && entry.renderHash !== bilibiliContentHash(expected)) {
+        const previousLinks = publishedBilibiliLinks(config);
+        const previous = renderBilibiliArticle(article, effectiveBilibiliConfig(config, registry, articles, previousLinks), articles);
+        const candidate = materialize(previous);
+        if (entry.renderHash === bilibiliContentHash(candidate)) {
+          prepared = previous;
+          expected = candidate;
+          renderedLinks = previousLinks;
+        }
+      }
       let published;
       if (entry && (entry.publicUrl || ['submitting', 'review_pending', 'published'].includes(entry.stage))) published = await editor.readPublished(entry, config.authorMid);
       const publicValidation = published && expected ? comparePublishedBilibiliArticle(expected, published) : undefined;
@@ -34,7 +49,7 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
       }
       if (publicValidation?.ok) {
         if (!readOnly) {
-          registry.articles[slug] = { ...entry, stage: 'published', publicUrl: published.publicUrl, sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(expected), sourceCommit };
+          registry.articles[slug] = { ...entry, stage: 'published', publicUrl: published.publicUrl, sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(expected), sourceCommit, renderedLinks };
           await store.save(registry);
         }
         report.articles.push({ slug, id: entry.id, status: 'already_current', publicUrl: published.publicUrl, validation: publicValidation }); continue;
@@ -65,7 +80,7 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
         // Before any editor mutation, persist the stage so a failed run resumes the same ID.
         entry.stage = 'draft'; await store.save(registry);
         expected = await editor.writeDraft(prepared, item.assets, entry, async (hash, url) => { entry.images ??= {}; entry.images[hash] = url; await store.save(registry); }, directory);
-        Object.assign(entry, { stage: 'draft', sourceHash: prepared.sourceHash, sourceCommit, renderHash: bilibiliContentHash(expected) });
+        Object.assign(entry, { stage: 'draft', sourceHash: prepared.sourceHash, sourceCommit, renderHash: bilibiliContentHash(expected), renderedLinks });
         await store.save(registry);
       }
       if (mode === 'draft') { report.articles.push({ slug, id: entry.id, status: 'draft_saved' }); continue; }

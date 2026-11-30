@@ -13,6 +13,13 @@ import { actionInputs } from '../src/action.mjs';
 const config = () => ({ version: 1, platform: 'bilibili', blogUrl: 'https://blog.example', authorMid: '12345', assetHosts: [], columns: {}, articles: { intro: { enabled: true, published: false } }, newArticles: { enabled: false, stateBranch: 'dev/bilibili-state', stateFile: 'bilibili-state.json' } });
 const article = (slug = 'intro') => ({ slug, data: { title: '测试文章', description: '副标题', series: 'test', seriesOrder: 0 }, body: '## 章节\n\n代码 `call()` 和 [链接](https://example.com/)\n\n```js\nconst x = 1;\n```\n\n| 名称 | 内容 |\n|---|---|\n| A | [B](https://example.com/b) |', sourceHash: 'a'.repeat(64), sourcePath: '/fixture/posts/intro.md' });
 
+test('an explicit Bilibili batch preserves its order and cannot select the same article twice', () => {
+  assert.equal(actionInputs({ SYNC_PLATFORM: 'bilibili', SYNC_ARTICLE: 'intro,follow-up' }).article, 'intro,follow-up');
+  assert.throws(() => actionInputs({ SYNC_PLATFORM: 'bilibili', SYNC_ARTICLE: 'intro,intro' }), { code: 'ARGUMENT_INVALID' });
+  assert.throws(() => actionInputs({ SYNC_PLATFORM: 'bilibili', SYNC_ARTICLE: 'all,intro' }), { code: 'ARGUMENT_INVALID' });
+  assert.throws(() => actionInputs({ SYNC_PLATFORM: 'zhihu', SYNC_ARTICLE: 'intro,follow-up' }), { code: 'ARGUMENT_INVALID' });
+});
+
 test('Bilibili configuration, owner and stable URL boundaries are explicit', () => {
   assert.doesNotThrow(() => validateBilibiliConfig(config()));
   for (const bad of [{ authorMid: 12345 }, { platform: 'zhihu' }, { articles: { intro: { enabled: true, published: true, id: '42', publicUrl: 'https://evil.example/opus/42' } } }]) assert.throws(() => validateBilibiliConfig({ ...config(), ...bad }));
@@ -126,6 +133,29 @@ test('draft reruns reuse one ID and do not publish', async () => {
   const f = await fixture(); await synchronizeBilibili(f.inputs); f.inputs.report.articles = []; await synchronizeBilibili(f.inputs);
   assert.equal(f.state.allocations, 1); assert.equal(f.state.submissions, 0); assert.equal(f.inputs.registry.articles.intro.id, '42');
   assert.equal(f.saved[0].articles.intro.stage, 'allocating'); assert.equal(f.inputs.report.articles[0].status, 'draft_saved');
+});
+
+test('a previously verified draft keeps the same rendering when another article becomes public', async () => {
+  const f = await fixture();
+  const neighbor = article('neighbor');
+  neighbor.data.seriesOrder = 1;
+  f.inputs.articles.set('neighbor', neighbor);
+  f.inputs.config.articles.neighbor = { enabled: true, published: false };
+  await synchronizeBilibili(f.inputs);
+  assert.deepEqual(f.inputs.registry.articles.intro.renderedLinks, {});
+  f.inputs.registry.articles.neighbor = { id: '43', stage: 'published', sourceUrl: 'https://blog.example/blog/neighbor', publicUrl: 'https://www.bilibili.com/opus/4300', images: {} };
+  f.inputs.mode = 'apply';
+  f.inputs.editor.submit = async (entry, prepared, persist) => {
+    assert.equal(entry.id, '42');
+    assert.equal(bilibiliContentHash(prepared), entry.renderHash);
+    assert.doesNotMatch(prepared.html, /bilibili\.com\/opus\/4300/);
+    await persist();
+    f.state.submissions++;
+  };
+  await synchronizeBilibili(f.inputs);
+  assert.equal(f.state.writes, 1);
+  assert.equal(f.state.submissions, 1);
+  assert.equal(f.inputs.registry.articles.intro.stage, 'review_pending');
 });
 
 test('pending review does not resubmit, and reconciliation records a confirmed public article', async () => {
