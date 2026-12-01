@@ -6,18 +6,21 @@ import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 import { fail } from './core.mjs';
+import { CreatorPublisher } from './publishing-browser.mjs';
 
 const { values } = parseArgs({ options: { platform: { type: 'string', default: 'zhihu' }, author: { type: 'string' }, output: { type: 'string' }, 'github-repo': { type: 'string' } } });
 const platform = values.platform;
-if (!['zhihu', 'bilibili'].includes(platform)) fail('CONFIG_INVALID', '--platform must be zhihu or bilibili.');
-if (!(platform === 'bilibili' ? /^[1-9]\d{0,29}$/ : /^[a-zA-Z0-9_-]+$/).test(values.author ?? '')) fail('CONFIG_INVALID', '--author must match the selected platform account identifier.');
-const domain = platform === 'bilibili' ? 'bilibili.com' : 'zhihu.com';
+const creator = platform === 'csdn' || platform === 'juejin';
+if (!['zhihu', 'bilibili', 'csdn', 'juejin'].includes(platform)) fail('CONFIG_INVALID', 'Invalid browser publisher platform.');
+if (!(['bilibili', 'juejin'].includes(platform) ? /^[1-9]\d{0,29}$/ : /^[a-zA-Z0-9_-]+$/).test(values.author ?? '')) fail('CONFIG_INVALID', '--author must match the selected platform account identifier.');
+const domains = { zhihu: 'zhihu.com', bilibili: 'bilibili.com', csdn: 'csdn.net', juejin: 'juejin.cn' };
+const domain = domains[platform];
 const onlyPlatform = host => host === domain || host.endsWith('.' + domain);
-const secretName = platform === 'bilibili' ? 'BILIBILI_STORAGE_STATE' : 'ZHIHU_STORAGE_STATE';
+const secretName = platform.toUpperCase() + '_STORAGE_STATE';
 const repository = values['github-repo'];
 if (repository && !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) fail('CONFIG_INVALID', 'Invalid GitHub repository.');
 const stateRoot = process.env.LOCALAPPDATA ?? process.env.XDG_STATE_HOME ?? path.join(os.homedir(), '.local/state');
-const output = platform === 'bilibili' && repository && !values.output ? null :
+const output = (platform === 'bilibili' || creator) && repository && !values.output ? null :
   path.resolve(values.output ?? path.join(stateRoot, `ArticleSyncAction/${platform}/private/storage-state.json`));
 if (output) {
   let gitRoot;
@@ -31,8 +34,9 @@ const browser = await chromium.launch({ headless: false });
 try {
   const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
-  await page.goto(platform === 'bilibili' ? 'https://member.bilibili.com/platform/upload/text' : 'https://www.zhihu.com/signin', { waitUntil: 'domcontentloaded' });
-  console.log(`请在打开的专用浏览器中手动登录${platform === 'bilibili' ? 'B站' : '知乎'}。程序等待指定账号，最长 10 分钟；不会自动输入账号、密码或验证码。`);
+  const loginPages = { zhihu: 'https://www.zhihu.com/signin', bilibili: 'https://member.bilibili.com/platform/upload/text', csdn: 'https://passport.csdn.net/login', juejin: 'https://juejin.cn/' };
+  await page.goto(loginPages[platform], { waitUntil: 'domcontentloaded' });
+  console.log(`请在打开的专用浏览器中手动登录${({ zhihu: '知乎', bilibili: 'B站', csdn: 'CSDN', juejin: '掘金' })[platform]}。程序等待指定账号，最长 10 分钟；不会自动输入账号、密码或验证码。`);
   if (platform === 'bilibili') {
     let confirmed = false;
     const deadline = Date.now() + 600_000;
@@ -45,6 +49,19 @@ try {
       await new Promise(resolve => setTimeout(resolve, 3000));
     }
     if (!confirmed) fail('AUTH_REQUIRED', 'The expected Bilibili account did not log in before the timeout.');
+  } else if (creator) {
+    let confirmed = false;
+    const deadline = Date.now() + 600_000;
+    const publisher = new CreatorPublisher({ platform, author: values.author }, context);
+    while (Date.now() < deadline) {
+      const cookies = await context.cookies(loginPages[platform]);
+      if (cookies.some(cookie => /^(UserName|sessionid|sessionid_ss|sid_guard)$/.test(cookie.name))) {
+        try { await publisher.assertAuthor(); confirmed = true; break; }
+        catch (error) { if (error.code === 'AUTHOR_MISMATCH') throw error; }
+      }
+      await new Promise(resolve => setTimeout(resolve, 3500));
+    }
+    if (!confirmed) fail('AUTH_REQUIRED', 'The expected creator account could not be verified.');
   } else await page.waitForFunction(async author => {
     try { const response = await fetch('/api/v4/me', { credentials: 'include' }); const user = await response.json(); return response.ok && user.url_token === author; } catch { return false; }
   }, values.author, { polling: 3000, timeout: 600_000 });

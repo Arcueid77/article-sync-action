@@ -1,18 +1,18 @@
 name: Article Sync
-description: Synchronize Markdown articles with Playwright, format verification and persistent IDs.
+description: Synchronize Markdown articles with platform APIs or Playwright and persistent IDs.
 author: Arcueid77
 branding:
   icon: repeat
   color: blue
 inputs:
   platform:
-    description: zhihu or bilibili. Zhihu remains the default.
+    description: zhihu, bilibili, cnblogs, devto, csdn, or juejin. Zhihu remains the default.
     default: zhihu
   mode:
-    description: plan (offline preview), verify, apply (publish/update), or draft, inspect and reconcile (Bilibili only).
+    description: Use plan, verify, apply (publish and update), draft (except Zhihu), or inspect and reconcile (Bilibili only).
     default: plan
   article:
-    description: A Markdown filename slug, all, or a comma-separated list for Bilibili.
+    description: A Markdown filename slug or all. Platforms other than Zhihu also accept comma-separated lists.
     default: all
   source-root:
     description: Source checkout directory relative to GITHUB_WORKSPACE.
@@ -28,6 +28,12 @@ inputs:
     description: Dedicated Zhihu session JSON from an Actions Secret. Unused in plan mode.
   bilibili-storage-state:
     description: Dedicated Bilibili session JSON from an Actions Secret. Unused in plan mode.
+  pilot-author:
+    description: Expected author for cnblogs, devto, csdn, or juejin.
+  pilot-login:
+    description: Optional separate MetaWeblog login name for cnblogs.
+  pilot-credential:
+    description: The selected platform's token or dedicated Playwright storage state. Unused in plan mode.
   github-token:
     description: Token with contents write permission for the dedicated state branch. Unused in plan mode.
   upload-artifacts:
@@ -76,6 +82,9 @@ runs:
         SYNC_EXPECTED_SHA: ${{ inputs.expected-sha }}
         ZHIHU_STORAGE_STATE: ${{ inputs.mode != 'plan' && inputs.zhihu-storage-state || '' }}
         BILIBILI_STORAGE_STATE: ${{ inputs.mode != 'plan' && inputs.bilibili-storage-state || '' }}
+        PILOT_AUTHOR: ${{ inputs.pilot-author }}
+        PILOT_LOGIN: ${{ inputs.pilot-login }}
+        PILOT_CREDENTIAL: ${{ inputs.mode != 'plan' && inputs.pilot-credential || '' }}
         GITHUB_TOKEN: ${{ inputs.mode != 'plan' && inputs.github-token || '' }}
       run: node "$ARTICLE_SYNC_ACTION_PATH/src/action.mjs"
     - name: Upload sanitized evidence

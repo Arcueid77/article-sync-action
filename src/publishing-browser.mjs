@@ -1,0 +1,226 @@
+import { fail } from './errors.mjs';
+import { canonicalMarkdown, editorAddress, publishedAddress } from './publishing-source.mjs';
+import { withTimeout } from './browser-timeout.mjs';
+
+const definitions = {
+  csdn: {
+    composer: 'https://editor.csdn.net/md/',
+    lists: ['https://mp.csdn.net/mp_blog/manage/article'],
+    title: 'input.article-bar__title--input',
+    editor: '.editor__inner',
+    action: /^(发布文章|更新文章)$/,
+    confirm: /^(发布|发布文章|确认发布|立即发布)$/,
+  },
+  juejin: {
+    composer: 'https://juejin.cn/editor/drafts/new',
+    lists: ['https://juejin.cn/creator/content/article', 'https://juejin.cn/creator/content/article/drafts'],
+    title: 'input.title-input, textarea.title-input',
+    editor: '.CodeMirror',
+    action: /^(发布|更新)$/,
+    confirm: /^(提交审核|确认发布|更新)$/,
+  },
+};
+
+export class CreatorPublisher {
+  constructor(config, context) { this.config = config; this.context = context; this.ui = definitions[config.platform]; }
+
+  async withPage(action) {
+    const page = await this.context.newPage();
+    try { return await action(page); }
+    finally { await withTimeout(page.close(), 5000, 'BROWSER_CLOSE_FAILED', 'creator.page.close'); }
+  }
+
+  async go(page, url) {
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
+    if (response && [403, 412, 429].includes(response.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'The creator portal refused this browser session.');
+    if (/passport\.csdn\.net|login|passport/.test(new URL(page.url()).hostname + new URL(page.url()).pathname)) {
+      fail('AUTH_REQUIRED', 'Sign in to the dedicated creator account.');
+    }
+    if (!response?.ok()) fail('CREATOR_PAGE_UNAVAILABLE', 'The native creator page could not be opened.');
+  }
+
+  async authorOn(page) {
+    if (this.config.platform === 'csdn') {
+      // The creator scripts use the account's server-issued UserName cookie.
+      const cookies = await this.context.cookies('https://mp.csdn.net');
+      const owner = cookies.find(cookie => cookie.name === 'UserName')?.value;
+      if (!owner) fail('AUTH_REQUIRED', 'The CSDN creator account is not signed in.');
+      if (owner.toLowerCase() !== this.config.author.toLowerCase()) fail('AUTHOR_MISMATCH', 'The CSDN creator account does not match.');
+      const pageReady = page.getByPlaceholder('请输入标题关键词', { exact: true }).or(page.locator(this.ui.title)).filter({ visible: true }).first();
+      await pageReady.waitFor({ state: 'visible', timeout: 10000 }).catch(() => fail('AUTH_REQUIRED', 'The CSDN creator controls are unavailable.'));
+      return;
+    }
+    const header = page.locator('header, .main-header, .main-navigator, .creator-header');
+    const profile = header.locator('a[href="/user/' + this.config.author + '"], a[href^="https://juejin.cn/user/' + this.config.author + '"]').filter({ visible: true });
+    if (!await profile.count()) {
+      const avatar = header.locator('[class="avatar"], [class="avatar-wrapper"], .user-dropdown').filter({ visible: true }).first();
+      if (await avatar.count()) await avatar.hover({ timeout: 2500 }).catch(() => {});
+    }
+    await profile.first().waitFor({ state: 'visible', timeout: 7000 }).catch(() => fail('AUTHOR_UNCONFIRMED', 'Cannot confirm the signed-in 掘金 profile in the creator header.'));
+    const path = new URL(await profile.first().getAttribute('href'), page.url()).pathname;
+    if (path !== '/user/' + this.config.author && !path.startsWith('/user/' + this.config.author + '/')) fail('AUTHOR_MISMATCH', 'The 掘金 creator account does not match.');
+  }
+
+  async assertAuthor() {
+    await this.withPage(async page => {
+      await this.go(page, this.ui.lists.at(-1));
+      await this.authorOn(page);
+    });
+  }
+
+  async inventory() {
+    const items = new Map();
+    for (const url of this.ui.lists) {
+      await this.withPage(async page => {
+        await this.go(page, url);
+        await this.authorOn(page);
+        let tabs = [null];
+        if (this.config.platform === 'csdn') {
+          const all = page.getByText('全部', { exact: true }).filter({ visible: true });
+          const drafts = page.getByText(/^(草稿箱|草稿)(?:[（(]\d+[）)])?$/, { exact: true }).filter({ visible: true });
+          if (await all.count() !== 1 || await drafts.count() !== 1) fail('INVENTORY_UNCONFIRMED', 'CSDN has not exposed both owned lists.');
+          tabs = [all, drafts];
+        }
+        for (const tab of tabs) {
+          if (tab) await tab.click({ timeout: 8000 });
+          const urls = new Set();
+          for (let n = 0; n < 80; n++) {
+            const list = page.locator('main, [role="main"], .article-list, .article-manage, .manage-content').filter({ visible: true }).first();
+            await list.waitFor({ state: 'visible', timeout: 8000 }).catch(() => fail('INVENTORY_UNCONFIRMED', 'The owned article list is not visible.'));
+            const rows = await list.locator('a[href]').evaluateAll(nodes => nodes.map(a => ({ url: a.href, title: a.innerText.trim() })).filter(row => row.title));
+            const articles = rows.flatMap(row => {
+              const publicUrl = publishedAddress(this.config, row.url);
+              const editorUrl = editorAddress(this.config.platform, row.url);
+              if (!publicUrl && !editorUrl) return [];
+              const id = editorUrl ? this.editorId(editorUrl) : this.publicId(publicUrl);
+              return [{ id, title: row.title, ...(publicUrl && { publicUrl }), ...(editorUrl && { editorUrl }) }];
+            });
+            const next = page.locator('button.btn-next, button[aria-label="下一页"], [title="下一页"]').filter({ visible: true });
+            const empty = list.getByText(/^(暂无数据|暂无文章|暂无草稿|暂无内容|还没有文章|还没有草稿)$/).filter({ visible: true });
+            if (!articles.length && !await empty.count()) fail('INVENTORY_UNCONFIRMED', 'An owned list has neither verified rows nor an empty result.');
+            // If the client changes how it paginates, do not declare the list complete.
+            if (await next.count() > 1) fail('INVENTORY_UNCONFIRMED', 'The list has more than one next-page control.');
+            for (const row of articles) {
+              const key = row.publicUrl ?? row.editorUrl;
+              if (urls.has(key)) fail('INVENTORY_UNCONFIRMED', 'The owned list repeated a previous page.');
+              urls.add(key);
+              items.set(key, row);
+            }
+            if (!await next.count() || !await next.isEnabled() || await next.getAttribute('aria-disabled') === 'true') break;
+            if (n === 79) fail('INVENTORY_UNCONFIRMED', 'The bounded owned list scan could not finish.');
+            const before = await list.innerText();
+            await next.click({ timeout: 8000 });
+            await page.waitForFunction(text => [...document.querySelectorAll('main, [role="main"], .article-list, .article-manage, .manage-content')]
+              .find(el => el.getClientRects().length)?.innerText !== text, before, { timeout: 8000 })
+              .catch(() => fail('INVENTORY_UNCONFIRMED', 'The next owned page did not load.'));
+          }
+        }
+      });
+    }
+    return [...items.values()];
+  }
+
+  editorId(address) {
+    const url = new URL(address);
+    return this.config.platform === 'csdn' ? url.searchParams.get('articleId') : url.pathname.split('/').at(-1);
+  }
+
+  publicId(address) { return new URL(address).pathname.replace(/\/$/, '').split('/').at(-1); }
+
+  async controls(page) {
+    const title = page.locator(this.ui.title).filter({ visible: true });
+    const editor = page.locator(this.ui.editor).filter({ visible: true });
+    await Promise.all([title.first().waitFor({ state: 'visible', timeout: 12000 }), editor.first().waitFor({ state: 'visible', timeout: 12000 })])
+      .catch(() => fail('EDITOR_UNCONFIRMED', 'The native Markdown editor did not load.'));
+    if (await title.count() !== 1 || await editor.count() !== 1) fail('EDITOR_UNCONFIRMED', 'The native editor has ambiguous controls.');
+    return { title, editor };
+  }
+
+  async value(editor) {
+    return editor.evaluate(node => node.CodeMirror?.getValue() ?? node.innerText);
+  }
+
+  async read(entry) {
+    const address = editorAddress(this.config.platform, entry.editorUrl);
+    if (!address) fail('EDITOR_BINDING_REQUIRED', 'The native draft/edit address must be recorded first.');
+    return this.withPage(async page => {
+      await this.go(page, address);
+      if (editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
+      const { title, editor } = await this.controls(page);
+      if (this.editorId(address) !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator editor ID did not match.');
+      if (!await title.inputValue()) fail('EDITOR_UNCONFIRMED', 'The server draft has not loaded its title.');
+      return { id: entry.id, title: await title.inputValue(), markdown: await this.value(editor), editorUrl: address, publicUrl: entry.publicUrl };
+    });
+  }
+
+  async write(prepared, entry, { publish, current, onAllocated }) {
+    return this.withPage(async page => {
+      const address = entry?.editorUrl ?? this.ui.composer;
+      await this.go(page, address);
+      if (entry?.editorUrl && editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
+      const { title, editor } = await this.controls(page);
+      const storedTitle = await title.inputValue();
+      if (current && (current.title !== storedTitle || canonicalMarkdown(current.markdown) !== canonicalMarkdown(await this.value(editor)))) {
+        fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The native editor changed after the verification read.');
+      }
+      if (!entry?.id && storedTitle.trim()) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The new editor opened an existing titled draft.');
+      const origin = new URL(page.url()).origin;
+      if (origin !== new URL(this.ui.composer).origin) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The native editor switched origins.');
+      await page.bringToFront();
+      await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+      await title.fill(prepared.title);
+      await editor.click({ timeout: 7000 });
+      await page.evaluate(body => navigator.clipboard.writeText(body), prepared.markdown);
+      await page.keyboard.press('Control+a');
+      await page.keyboard.press('Control+v');
+      if (await title.inputValue() !== prepared.title || canonicalMarkdown(await this.value(editor)) !== canonicalMarkdown(prepared.markdown)) {
+        fail('EDITOR_FORMAT_MISMATCH', 'The native editor did not preserve the intended Markdown.');
+      }
+
+      if (this.config.platform === 'csdn' && (!entry?.id || !publish)) {
+        const save = page.locator('button[data-title="保存草稿"]').filter({ visible: true });
+        if (await save.count() !== 1 || !await save.isEnabled()) fail('DRAFT_CONTROL_UNCONFIRMED', 'CSDN does not show an enabled native save button.');
+        await save.click({ timeout: 8000 });
+      }
+      if (this.config.platform === 'juejin') {
+        await page.getByText('保存成功', { exact: false }).first().waitFor({ state: 'visible', timeout: 20000 })
+          .catch(() => fail('DRAFT_SAVE_UNKNOWN', '掘金 did not show a saved draft acknowledgement.'));
+      }
+
+      let edited = editorAddress(this.config.platform, page.url());
+      if (!edited) {
+        await page.waitForURL(value => Boolean(editorAddress(this.config.platform, String(value))), { timeout: 12000 }).catch(() => {});
+        edited = editorAddress(this.config.platform, page.url());
+      }
+      if (!edited) fail('DRAFT_SAVE_UNKNOWN', 'The saved editor did not expose its exact draft address.');
+      const id = this.editorId(edited);
+      if (entry?.id && id !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor changed the article ID.');
+      await onAllocated?.({ id, editorUrl: edited });
+      if (!publish) return { id, editorUrl: edited };
+
+      const trigger = page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
+      if (await trigger.count() !== 1 || !await trigger.isEnabled()) fail('PUBLISH_FORM_UNCONFIRMED', 'The native publication form did not open.');
+      await trigger.click({ timeout: 8000 });
+      const dialog = page.locator('[role="dialog"], .publish-popup, .publish-modal, .modal-publish').filter({ visible: true });
+      if (await dialog.count() !== 1) fail('PUBLISH_FORM_UNCONFIRMED', 'The publication confirmation area is ambiguous.');
+      if (await dialog.getByText(/我已阅读|同意.*协议|安全验证|验证码|实名认证/).filter({ visible: true }).count()) {
+        fail('USER_ACTION_REQUIRED', 'The publication form requires an account or agreement action.');
+      }
+      const privateAudience = dialog.getByRole('radio', { name: /^(私密|仅自己|仅粉丝可见|付费)$|^(定时发布)$/ }).filter({ visible: true });
+      for (const option of await privateAudience.all()) {
+        if (await option.getAttribute('aria-checked') === 'true' || await option.isChecked().catch(() => false)) fail('PUBLISH_FORM_UNCONFIRMED', 'The publication form has a restricted audience.');
+      }
+      const submit = dialog.getByRole('button', { name: this.ui.confirm }).filter({ visible: true });
+      if (await submit.count() !== 1 || !await submit.isEnabled()) fail('PUBLISH_FORM_UNCONFIRMED', 'The publication form needs completion in the creator portal.');
+      await submit.click({ timeout: 8000 }).catch(() => {});
+      const confirmation = page.getByText(/^(文章发布成功|发布成功|已提交审核|提交审核成功|更新成功|审核中)$/).filter({ visible: true }).first();
+      const acknowledged = await confirmation.waitFor({ state: 'visible', timeout: 17000 }).then(() => true, () => false);
+      const linked = await page.locator('a[href]').evaluateAll(nodes => nodes.map(a => ({ url: a.href, label: a.innerText.trim() }))
+        .filter(item => /^(查看文章|查看博文|查看原文|查看详情)$/.test(item.label)));
+      const targets = [...new Set(linked.map(link => publishedAddress(this.config, link.url)).filter(Boolean))];
+      const publicUrl = entry?.publicUrl || publishedAddress(this.config, page.url()) || (targets.length === 1 ? targets[0] : undefined);
+      if (!acknowledged && !publicUrl) fail('WRITE_OUTCOME_UNKNOWN', 'The creator has not confirmed public submission.');
+      return { id, editorUrl: edited, ...(publicUrl && { publicUrl }) };
+    });
+  }
+}

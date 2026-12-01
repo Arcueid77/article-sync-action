@@ -5,13 +5,15 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { fail } from './errors.mjs';
 
+const pilotPlatforms = ['cnblogs', 'devto', 'csdn', 'juejin'];
+
 export function actionInputs(env = process.env) {
   const platform = env.SYNC_PLATFORM || 'zhihu';
-  if (!['zhihu', 'bilibili'].includes(platform)) fail('ARGUMENT_INVALID', 'Unsupported synchronization platform.');
+  if (!['zhihu', 'bilibili', ...pilotPlatforms].includes(platform)) fail('ARGUMENT_INVALID', 'Unsupported synchronization platform.');
   const mode = env.SYNC_MODE || 'plan';
-  if (!['plan', 'verify', 'apply', ...(platform === 'bilibili' ? ['draft', 'inspect', 'reconcile'] : [])].includes(mode)) fail('ARGUMENT_INVALID', 'Unsupported synchronization mode.');
+  if (!['plan', 'verify', 'apply', ...(platform === 'bilibili' ? ['draft', 'inspect', 'reconcile'] : pilotPlatforms.includes(platform) ? ['draft'] : [])].includes(mode)) fail('ARGUMENT_INVALID', 'Unsupported synchronization mode.');
   const article = env.SYNC_ARTICLE || 'all';
-  const slugs = platform === 'bilibili' ? article.split(',') : [article];
+  const slugs = platform === 'zhihu' ? [article] : article.split(',');
   if (!slugs.every(slug => /^[a-z0-9][a-z0-9-]*$/.test(slug)) || slugs.length > 1 && (new Set(slugs).size !== slugs.length || slugs.includes('all'))) fail('ARGUMENT_INVALID', 'Invalid article selection.');
   const sourceRoot = path.resolve(env.GITHUB_WORKSPACE || process.cwd(), env.SYNC_SOURCE_ROOT || '.');
   const config = path.resolve(sourceRoot, env.SYNC_CONFIG || 'article-sync.json');
@@ -62,13 +64,17 @@ export async function runAction(env = process.env) {
     console.log('A newer deployment succeeded during setup; the old source was skipped.');
     return 0;
   }
-  const args = [fileURLToPath(new URL(inputs.platform === 'bilibili' ? './bilibili-cli.mjs' : './cli.mjs', import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
+  const pilot = pilotPlatforms.includes(inputs.platform);
+  const script = pilot ? './publishing-cli.mjs' : inputs.platform === 'bilibili' ? './bilibili-cli.mjs' : './cli.mjs';
+  const args = [fileURLToPath(new URL(script, import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
   if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
+  if (pilot) args.push('--platform', inputs.platform);
   const childEnv = { ...env };
   delete childEnv.ZHIHU_STORAGE_STATE_FILE;
   delete childEnv.BILIBILI_STORAGE_STATE_FILE;
   if (inputs.mode === 'plan' || inputs.platform !== 'zhihu') delete childEnv.ZHIHU_STORAGE_STATE;
   if (inputs.mode === 'plan' || inputs.platform !== 'bilibili') delete childEnv.BILIBILI_STORAGE_STATE;
+  if (!pilot || inputs.mode === 'plan') delete childEnv.PILOT_CREDENTIAL;
   if (inputs.mode === 'plan') delete childEnv.GITHUB_TOKEN;
   return await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { env: childEnv, stdio: 'inherit', shell: false });

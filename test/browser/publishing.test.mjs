@@ -1,0 +1,76 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { CreatorPublisher } from '../../src/publishing-browser.mjs';
+import { pilotConfig } from '../../src/publishing-source.mjs';
+
+for (const platform of ['csdn', 'juejin']) {
+  test(platform + ' Playwright saves and reopens a draft and updates the same editor once', async t => {
+    const browser = await chromium.launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    const isCsdn = platform === 'csdn';
+    const author = isCsdn ? 'fixture_author' : '9912345612345678';
+    const id = isCsdn ? '1234567' : '9234567890123456';
+    const draftUrl = isCsdn ? 'https://editor.csdn.net/md/?articleId=' + id : 'https://juejin.cn/editor/drafts/' + id;
+    const publicUrl = isCsdn ? 'https://blog.csdn.net/' + author + '/article/details/' + id : 'https://juejin.cn/post/9323456789012345';
+    const config = pilotConfig({
+      version: 1, blogUrl: 'https://blog.example', stateBranch: 'dev/article-state',
+      allowPublish: true, assetHosts: ['blog.example'],
+    }, platform, author);
+    if (isCsdn) await context.addCookies([{ name: 'UserName', value: author, domain: '.csdn.net', path: '/' }]);
+    let saved = { title: '', markdown: '' }, submits = 0;
+    await context.route('https://**/*', async route => {
+      const request = route.request(), url = new URL(request.url());
+      if (url.pathname === '/fixture/save') {
+        saved = request.postDataJSON();
+        return route.fulfill({ json: { saved: true } });
+      }
+      if (url.pathname === '/fixture/submit') {
+        submits++;
+        saved = request.postDataJSON();
+        return route.fulfill({ json: { saved: true } });
+      }
+      if (url.pathname === '/mp_blog/manage/article' || url.pathname.startsWith('/creator/content/article')) {
+        return route.fulfill({ contentType: 'text/html; charset=UTF-8', body:
+          '<header><a href="/user/' + author + '">我的主页</a></header><main><input placeholder="请输入标题关键词"><button>全部</button><button>草稿箱</button><p>暂无文章</p></main>',
+        });
+      }
+      if (!(url.pathname.startsWith('/md/') || url.pathname.startsWith('/editor/drafts/'))) return route.abort();
+      const titleClass = isCsdn ? 'article-bar__title--input' : 'title-input';
+      const editorClass = isCsdn ? 'editor__inner' : 'CodeMirror';
+      const hostDraftPath = new URL(draftUrl).pathname + new URL(draftUrl).search;
+      const state = url.href === draftUrl ? saved : { title: '', markdown: '' };
+      return route.fulfill({ contentType: 'text/html; charset=UTF-8', body:
+        '<!doctype html><meta charset="utf-8"><style>pre{min-height:100px}</style><input class="' + titleClass + '"><pre class="' + editorClass + '" contenteditable="true"></pre>' +
+        '<button id="save" data-title="保存草稿">保存草稿</button><button id="open">' + (isCsdn ? '发布文章' : '更新') + '</button>' +
+        '<section id="dialog" role="dialog" hidden><button id="submit">' + (isCsdn ? '确认发布' : '更新') + '</button></section><p id="status"></p>' +
+        '<script>const title=document.querySelector("input"), editor=document.querySelector("pre"), status=document.getElementById("status"), dialog=document.getElementById("dialog");' +
+        'title.value=' + JSON.stringify(state.title) + '; editor.innerText=' + JSON.stringify(state.markdown) + ';' +
+        'function data(){return {title:title.value, markdown:editor.innerText}}' +
+        'async function persist(){await fetch("/fixture/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())}); history.replaceState({}, "", ' + JSON.stringify(hostDraftPath) + ');status.innerText="保存成功";}' +
+        'document.getElementById("save").onclick=persist;' + (isCsdn ? '' : 'editor.addEventListener("input",persist);') +
+        'document.getElementById("open").onclick=()=>dialog.hidden=false;' +
+        'document.getElementById("submit").onclick=async()=>{await fetch("/fixture/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())});dialog.hidden=true;status.innerText="发布成功";const a=document.createElement("a");a.href=' + JSON.stringify(publicUrl) + ';a.innerText="查看文章";document.body.append(a)};</script>',
+      });
+    });
+    const publisher = new CreatorPublisher(config, context);
+    await publisher.assertAuthor();
+    assert.deepEqual(await publisher.inventory(), []);
+    const article = { title: 'Fixture 原稿', markdown: '## 正文\n\n内容' };
+    let persisted;
+    const receipt = await publisher.write(article, undefined, { publish: false, onAllocated: async value => { persisted = value; } });
+    assert.equal(receipt.editorUrl, draftUrl);
+    assert.equal(persisted.id, id);
+    const firstRead = await publisher.read(receipt);
+    assert.equal(firstRead.markdown, article.markdown);
+    assert.equal(submits, 0);
+
+    const update = { ...article, markdown: '## 正文\n\n已经更新' };
+    const published = await publisher.write(update, receipt, { publish: true, current: firstRead });
+    assert.equal(published.id, id);
+    assert.equal(published.publicUrl, publicUrl);
+    assert.equal((await publisher.read(published)).markdown, update.markdown);
+    assert.equal(submits, 1);
+  });
+}

@@ -56,12 +56,12 @@ export class FileRegistry {
 }
 
 export class GitHubRegistry {
-  constructor(config, { repository, token, branch = config.newArticles?.stateBranch, fetchImpl = fetch, validate = validateRegistry, empty = emptyRegistry } = {}) {
+  constructor(config, { repository, token, branch = config.newArticles?.stateBranch, fetchImpl = fetch, validate = validateRegistry, empty = emptyRegistry, existingBranchOnly = false } = {}) {
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository ?? '') || !token || !/^dev\/[a-z0-9-]+$/.test(branch ?? '')) fail('REGISTRY_REQUIRED', 'The trusted repository, token and dedicated state branch are required.');
     this.config = config; this.repository = repository; this.token = token; this.branch = branch; this.fetch = fetchImpl; this.validate = validate; this.empty = empty;
     this.file = config.newArticles?.stateFile ?? 'article-sync-state.json';
     if (!/^[a-z][a-z0-9-]*\.json$/.test(this.file)) fail('CONFIG_INVALID', 'The state filename must be a plain JSON basename.');
-    this.sha = null; this.branchExists = false;
+    this.sha = null; this.branchExists = false; this.existingBranchOnly = existingBranchOnly;
   }
   async request(method, endpoint, body, allowMissing = false) {
     let response;
@@ -79,8 +79,11 @@ export class GitHubRegistry {
   async load() {
     const ref = await this.request('GET', `/git/ref/heads/${this.branch}`, undefined, true);
     this.branchExists = Boolean(ref);
+    if (!ref && this.existingBranchOnly) fail('REGISTRY_REQUIRED', 'The existing publication state branch is unavailable.');
     if (!ref) return this.empty(this.config);
-    const file = await this.request('GET', `/contents/${this.file}?ref=${encodeURIComponent(this.branch)}`);
+    const file = await this.request('GET', `/contents/${this.file}?ref=${encodeURIComponent(this.branch)}`, undefined, this.existingBranchOnly);
+    this.sha = null;
+    if (!file) return this.empty(this.config);
     if (file.type !== 'file' || file.encoding !== 'base64' || !/^[a-f0-9]{40}$/.test(file.sha) || typeof file.content !== 'string') fail('REGISTRY_INVALID', 'Registry file metadata is invalid.');
     this.sha = file.sha;
     let registry;
@@ -89,6 +92,7 @@ export class GitHubRegistry {
   }
   async save(registry) {
     this.validate(registry, this.config);
+    if (!this.branchExists && this.existingBranchOnly) fail('REGISTRY_REQUIRED', 'The existing publication state branch is unavailable.');
     if (!this.branchExists) {
       const repository = await this.request('GET', '');
       if (typeof repository.default_branch !== 'string' || !repository.default_branch) fail('REGISTRY_INVALID', 'The repository default branch is unavailable.');

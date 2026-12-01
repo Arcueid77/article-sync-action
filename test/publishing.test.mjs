@@ -1,0 +1,153 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { load } from 'cheerio';
+import { actionInputs } from '../src/action.mjs';
+import { CnblogsPublisher, DevPublisher } from '../src/publishing-api.mjs';
+import { emptyPilotRegistry, pilotConfig, preparePilotArticle, validatePilotRegistry } from '../src/publishing-source.mjs';
+import { synchronizePilot } from '../src/publishing-sync.mjs';
+import { GitHubRegistry } from '../src/registry.mjs';
+
+const setup = (platform, author = 'author') => pilotConfig({
+  version: 1, blogUrl: 'https://blog.example', stateBranch: 'dev/article-state', allowPublish: true,
+  source: { seriesTitle: 'hex' }, assetHosts: ['blog.example'], mappings: {},
+}, platform, author);
+const post = (slug, order, body = '## 正文\n\n正文') => ({
+  slug, sourceHash: 'a'.repeat(64), data: { title: slug, series: 'example', seriesOrder: order }, body,
+});
+const plans = () => {
+  const posts = [post('first', 0), post('second', 1, '## 示例\n\n![截图](/img/demo.png)\n\n```js\nlet a = 1;\n```')];
+  return new Map(posts.map(item => [item.slug, item]));
+};
+
+test('all four destinations use the same planning entry point and preserve source links and images', () => {
+  for (const id of ['cnblogs', 'devto', 'csdn', 'juejin']) {
+    assert.equal(actionInputs({ SYNC_PLATFORM: id, SYNC_MODE: 'draft' }).platform, id);
+    const cfg = setup(id, id === 'juejin' ? '9123456789' : 'author');
+    const articles = plans();
+    const rendered = preparePilotArticle(articles.get('second'), cfg, articles, emptyPilotRegistry(cfg));
+    assert.equal(rendered.title, '0x01：second');
+    assert.match(rendered.markdown, /https:\/\/blog\.example\/img\/demo\.png/);
+    assert.match(rendered.markdown, /https:\/\/blog\.example\/blog\/first/);
+    assert.match(rendered.markdown, /https:\/\/blog\.example\/blog\/second/);
+    assert.match(rendered.markdown, /let a = 1;/);
+  }
+});
+
+test('DEV uses the owned inventory and updates the original ID with the source canonical URL', async () => {
+  const calls = [];
+  let article;
+  const profile = { id: 12, username: 'author' };
+  const dev = new DevPublisher(setup('devto'), 'fixture-api-token', async (url, request) => {
+    assert.equal(request.headers['api-key'], 'fixture-api-token');
+    const u = new URL(url);
+    calls.push([request.method, u.pathname]);
+    if (u.pathname.endsWith('/users/me')) return Response.json(profile);
+    if (u.pathname.endsWith('/articles/me/all')) return Response.json(article ? [article] : []);
+    const { article: requested } = JSON.parse(request.body);
+    article = { ...requested, id: 42, user: profile, url: 'https://dev.to/author/first-copy' };
+    return Response.json(article);
+  });
+  await dev.assertAuthor();
+  assert.deepEqual(await dev.inventory(), []);
+  const data = { title: '原文', markdown: '正文', series: 'example', sourceUrl: 'https://blog.example/blog/first' };
+  const draft = await dev.write(data, undefined, { publish: false });
+  assert.equal(draft.published, false);
+  const edited = await dev.write({ ...data, markdown: '改稿' }, draft, { publish: true });
+  assert.equal(edited.id, draft.id);
+  assert.equal((await dev.read(edited)).markdown, '改稿');
+  assert.equal(article.canonical_url, data.sourceUrl);
+  assert.deepEqual(calls.slice(2, 4), [['POST', '/api/articles'], ['PUT', '/api/articles/42']]);
+});
+
+test('博客园 uses the designated MetaWeblog identity and keeps the category on same-ID edits', async () => {
+  const methods = [];
+  const cfg = setup('cnblogs');
+  const response = value => new Response('<methodResponse><params><param><value>' + value + '</value></param></params></methodResponse>');
+  const fields = (content, id = '95') => '<struct><member><name>postid</name><value><string>' + id + '</string></value></member><member><name>title</name><value><string>原文</string></value></member><member><name>description</name><value><string>' + content + '</string></value></member><member><name>link</name><value><string>https://www.cnblogs.com/author/p/95</string></value></member></struct>';
+  const api = new CnblogsPublisher(cfg, 'fixture-token', async (url, request) => {
+    assert.equal(url, 'https://rpc.cnblogs.com/metaweblog/author');
+    const $ = load(request.body, { xml: true });
+    const method = $('methodName').text();
+    methods.push(method);
+    assert.match(request.body, /fixture-token/);
+    if (method === 'blogger.getUsersBlogs') return response('<array><data><value><struct><member><name>url</name><value><string>https://www.cnblogs.com/author/</string></value></member><member><name>blogid</name><value><string>author</string></value></member></struct></value></data></array>');
+    if (method === 'metaWeblog.getRecentPosts') return response('<array><data></data></array>');
+    if (method === 'metaWeblog.newPost') {
+      assert.equal($('boolean').last().text(), '0');
+      return response('<string>95</string>');
+    }
+    if (method === 'metaWeblog.getPost') return response(fields('正文'));
+    assert.equal(method, 'metaWeblog.editPost');
+    assert.equal($('param').first().text(), '95');
+    assert.match(request.body, /\[Markdown\]/);
+    assert.match(request.body, /existing-category/);
+    return response('<boolean>1</boolean>');
+  });
+  await api.assertAuthor();
+  assert.equal((await api.inventory()).length, 0);
+  const prepared = { title: '原文', markdown: '正文', series: 'example' };
+  const draft = await api.write(prepared, undefined, { publish: false });
+  const current = await api.read(draft);
+  current.metadata.categories = ['existing-category'];
+  assert.equal((await api.write(prepared, draft, { publish: true, current })).id, '95');
+  assert.deepEqual(methods, ['blogger.getUsersBlogs', 'metaWeblog.getRecentPosts', 'metaWeblog.newPost', 'metaWeblog.getPost', 'metaWeblog.editPost']);
+});
+
+test('a lost publication response never retries the same write before a verified readback', async () => {
+  const config = setup('devto');
+  const articles = plans();
+  const registry = emptyPilotRegistry(config);
+  const url = 'https://dev.to/author/first';
+  registry.articles.first = { id: '42', stage: 'published', sourceUrl: 'https://blog.example/blog/first', publicUrl: url };
+  let writes = 0, applied;
+  let available = false;
+  const publisher = {
+    async assertAuthor() {},
+    async inventory() { return []; },
+    async read() { return { id: '42', title: 'old', markdown: 'old', publicUrl: url }; },
+    async write(expected, existing) {
+      assert.equal(existing.id, '42');
+      assert.equal(registry.articles.first.stage, 'submitting');
+      writes++; applied = expected;
+      throw Object.assign(new Error('lost'), { code: 'WRITE_OUTCOME_UNKNOWN' });
+    },
+  };
+  const store = { async save(value) { validatePilotRegistry(value, config); } };
+  const run = async () => {
+    const report = [];
+    await synchronizePilot({ config, articles, slugs: ['first'], registry, store, publisher, mode: 'apply', report, sourceCommit: 'd'.repeat(40),
+      confirmPublic: async (actual, expected) => actual === url && available && expected.markdown === applied.markdown });
+    return report[0].status;
+  };
+  assert.equal(await run(), 'failed');
+  assert.equal(await run(), 'review_pending');
+  assert.equal(writes, 1);
+  available = true;
+  assert.equal(await run(), 'published');
+  assert.equal(registry.articles.first.publicUrl, url);
+  assert.equal(await run(), 'already_current');
+  assert.equal(writes, 1);
+});
+
+test('new registries reuse the existing state branch and do not create a branch', async () => {
+  const config = setup('devto');
+  let missing = false;
+  const calls = [];
+  const store = new GitHubRegistry(config, {
+    token: 'fixture-token', repository: 'demo/site', existingBranchOnly: true,
+    empty: emptyPilotRegistry, validate: validatePilotRegistry,
+    fetchImpl: async (url, input) => {
+      calls.push([input.method, new URL(url).pathname]);
+      if (url.includes('/git/ref/') && !missing) return Response.json({ object: { sha: 'a'.repeat(40) } });
+      return input.method === 'GET' ? new Response(null, { status: 404 }) : Response.json({ content: { sha: 'c'.repeat(40) } });
+    },
+  });
+  const state = await store.load();
+  await store.save(state);
+  assert.equal(calls.at(-1)[0], 'PUT');
+  assert.match(calls.at(-1)[1], /devto-sync-state\.json$/);
+  missing = true;
+  await assert.rejects(store.load(), { code: 'REGISTRY_REQUIRED' });
+  await assert.rejects(store.save(state), { code: 'REGISTRY_REQUIRED' });
+  assert(!calls.some(([method]) => method === 'POST'));
+});

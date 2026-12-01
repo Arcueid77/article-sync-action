@@ -36,8 +36,8 @@ async function loadImageUrls(page, urls) {
 }
 
 export async function readStorageState(file, platform = 'zhihu', serialized) {
-  if (!['zhihu', 'bilibili'].includes(platform)) fail('AUTH_STATE_INVALID', 'Unknown session platform.');
-  const domain = platform === 'bilibili' ? 'bilibili.com' : 'zhihu.com';
+  if (!['zhihu', 'bilibili', 'csdn', 'juejin'].includes(platform)) fail('AUTH_STATE_INVALID', 'Unknown session platform.');
+  const domain = { zhihu: 'zhihu.com', bilibili: 'bilibili.com', csdn: 'csdn.net', juejin: 'juejin.cn' }[platform];
   const permitted = host => host === domain || host.endsWith('.' + domain);
   let state;
   try { state = JSON.parse(serialized ?? await fs.readFile(file, 'utf8')); } catch { fail('AUTH_STATE_INVALID', 'The authentication state is missing or invalid.'); }

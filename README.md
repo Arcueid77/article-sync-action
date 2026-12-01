@@ -12,6 +12,8 @@ Source-controlled article publishing and updates for GitHub Actions. The first a
 
 B 站的配置、草稿模式和验证边界见 [B 站适配说明](docs/bilibili.md)。首次只用 `draft`，公开发布默认关闭。
 
+博客园、DEV、CSDN 和掘金的配置见[新增平台接入说明](docs/additional-publishers.md)。
+
 ## 已有能力
 
 - `plan` 离线预览、`verify` 核验、`apply` 发布或更新；默认 `plan`。
