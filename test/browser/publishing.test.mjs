@@ -14,7 +14,7 @@ for (const platform of ['csdn', 'juejin']) {
     const id = isCsdn ? '1234567' : '9234567890123456';
     const draftUrl = isCsdn ? 'https://editor.csdn.net/md/?articleId=' + id : 'https://juejin.cn/editor/drafts/' + id;
     const publicUrl = isCsdn ? 'https://blog.csdn.net/' + author + '/article/details/' + id : 'https://juejin.cn/post/9323456789012345';
-    const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle';
+    const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle?client=fixture';
     const config = pilotConfig({
       version: 1, blogUrl: 'https://blog.example', stateBranch: 'dev/article-state',
       allowPublish: true, assetHosts: ['blog.example'],

@@ -21,7 +21,8 @@ const definitions = {
     confirm: /^(提交审核|确认发布|更新)$/,
   },
 };
-const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle';
+const isCsdnDraftSave = url =>
+  url.origin === 'https://bizapi.csdn.net' && url.pathname === '/blog-console-api/v3/mdeditor/saveArticle';
 const csdnImportControl = 'input#import-markdown-file-input[type="file"][accept=".md"]';
 
 export class CreatorPublisher {
@@ -320,6 +321,8 @@ export class CreatorPublisher {
       let allowCsdnSave = false;
       let sentCsdnSave = false;
       let rejectedCsdnSave = false;
+      let nativeValidationRan = false;
+      let saveNetworkError;
       const guardCsdnSave = route => {
         if (route.request().method() !== 'POST') return route.fallback();
         // The editor can autosave. Let one native creation through only after
@@ -335,7 +338,17 @@ export class CreatorPublisher {
         sentCsdnSave = true;
         return route.fallback();
       };
-      if (newCsdnDraft) await page.route(csdnSaveUrl, guardCsdnSave);
+      if (newCsdnDraft) {
+        await page.route(isCsdnDraftSave, guardCsdnSave);
+        page.on('console', message => {
+          if (message.text().startsWith('发布数据')) nativeValidationRan = true;
+        });
+        page.on('requestfailed', request => {
+          if (!sentCsdnSave || request.method() !== 'POST' || !isCsdnDraftSave(new URL(request.url()))) return;
+          const reason = request.failure()?.errorText;
+          if (/^net::ERR_[A-Z0-9_]+$/.test(reason ?? '') && reason !== 'net::ERR_BLOCKED_BY_CLIENT') saveNetworkError = reason;
+        });
+      }
 
       const address = entry?.editorUrl ?? this.ui.composer;
       await this.go(page, address);
@@ -383,22 +396,38 @@ export class CreatorPublisher {
       if (csdn && (newCsdnDraft || !publish)) {
         const save = page.locator('button[data-title="保存草稿"]').filter({ visible: true });
         if (await save.count() !== 1 || !await save.isEnabled()) fail('DRAFT_CONTROL_UNCONFIRMED', 'CSDN does not show an enabled native save button.');
+        // The manual save can wait for the editor's background save cycle.
         const receipt = newCsdnDraft ? page.waitForResponse(response =>
-          response.request().method() === 'POST' && response.url() === csdnSaveUrl,
-        { timeout: 20000 }).catch(() => null) : null;
+          response.request().method() === 'POST' && isCsdnDraftSave(new URL(response.url())),
+        { timeout: 65000 }).catch(() => null) : null;
         allowCsdnSave = true;
         await save.click({ timeout: 8000 });
         if (receipt) {
           const response = await receipt;
-          const result = response?.ok() ? await response.json().catch(() => null) : null;
+          const result = response ? await response.json().catch(() => null) : null;
           const id = result?.data?.id;
-          if (result?.code !== 200 || (typeof id === 'number' && !Number.isSafeInteger(id)) || !/^[1-9]\d{0,30}$/.test(String(id))) {
+          if (response?.ok() && result?.code === 200 && (typeof id !== 'number' || Number.isSafeInteger(id)) && /^[1-9]\d{0,30}$/.test(String(id))) {
+            createdEditor = this.ui.composer + '?articleId=' + id;
+          } else if (!response && sentCsdnSave) {
+            createdEditor = editorAddress('csdn', page.url());
+          }
+          if (!createdEditor) {
+            const prompt = await page.locator('[role="dialog"], .login-mark, .modal__inner').filter({ visible: true })
+              .getByText(/请先登录|重新登[录陆]|安全验证|验证码|实名认证/).filter({ visible: true }).count();
+            console.log(JSON.stringify({
+              event: 'csdn_draft_save_unconfirmed', nativeValidationRan, sentCsdnSave, rejectedCsdnSave, saveNetworkError,
+              httpStatus: response?.status() ?? null, providerCode: Number.isInteger(result?.code) ? result.code : null,
+              accountPrompt: prompt > 0,
+            }));
             if (rejectedCsdnSave && !sentCsdnSave) fail('DRAFT_PAYLOAD_MISMATCH', 'The CSDN draft submission differed from the verified document.');
+            if (response?.status() === 401 || result?.code === 401) fail('AUTH_REQUIRED', 'CSDN rejected the creator session when saving.');
+            if ([403, 429].includes(response?.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'CSDN restricted the draft save.');
+            if (prompt) fail('USER_ACTION_REQUIRED', 'CSDN requests an account action before saving.');
             fail('DRAFT_SAVE_UNKNOWN', 'CSDN did not return an exact new draft ID.');
           }
-          createdEditor = this.ui.composer + '?articleId=' + id;
-          await onAllocated?.({ id: String(id), editorUrl: createdEditor });
-          if (!publish) return { id: String(id), editorUrl: createdEditor };
+          const createdId = this.editorId(createdEditor);
+          await onAllocated?.({ id: createdId, editorUrl: createdEditor });
+          if (!publish) return { id: createdId, editorUrl: createdEditor };
         }
       }
       if (this.config.platform === 'juejin') {
@@ -415,7 +444,7 @@ export class CreatorPublisher {
       if (createdEditor && edited !== createdEditor) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor URL did not match the CSDN draft receipt.');
       const id = this.editorId(edited);
       if (entry?.id && id !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor changed the article ID.');
-      if (createdEditor) await page.unroute(csdnSaveUrl, guardCsdnSave);
+      if (createdEditor) await page.unroute(isCsdnDraftSave, guardCsdnSave);
       else await onAllocated?.({ id, editorUrl: edited });
       if (!publish) return { id, editorUrl: edited };
 
