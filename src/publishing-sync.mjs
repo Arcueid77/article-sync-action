@@ -111,7 +111,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         receipt = await publisher.write(prepared, previous, { publish, current, onAllocated: !previous?.id ? allocate : undefined });
       } catch (error) {
         // The two form errors occur before the final click. A draft may already exist.
-        if (!previous && row.id === null && error.code === 'EDITOR_UNCONFIRMED') {
+        if (!previous && row.id === null && ['EDITOR_UNCONFIRMED', 'EDITOR_ORIGIN_UNCONFIRMED', 'NEW_DRAFT_UNCONFIRMED'].includes(error.code)) {
           // No title or body was entered. Release this unused reservation,
           // so the next attempt repeats duplicate detection.
           delete registry.articles[slug];

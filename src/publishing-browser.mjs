@@ -237,9 +237,19 @@ export class CreatorPublisher {
       if (current && (current.title !== storedTitle || canonicalMarkdown(current.markdown) !== canonicalMarkdown(await this.value(editor)))) {
         fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The native editor changed after the verification read.');
       }
-      if (!entry?.id && storedTitle.trim()) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The new editor opened an existing titled draft.');
       const origin = new URL(page.url()).origin;
-      if (origin !== new URL(this.ui.composer).origin) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The native editor switched origins.');
+      if (origin !== new URL(this.ui.composer).origin) fail('EDITOR_ORIGIN_UNCONFIRMED', 'The native editor switched origins.');
+      if (!entry?.id) {
+        const csdn = this.config.platform === 'csdn';
+        const existingDraft = csdn && editorAddress('csdn', page.url());
+        let titleIsNew = !storedTitle.trim();
+        if (csdn && storedTitle.trim() === '【无标题】') {
+          const initial = canonicalMarkdown(await this.value(editor));
+          // CSDN initializes new Markdown documents with an untitled tutorial.
+          titleIsNew = !initial || (initial.includes('# 欢迎使用Markdown编辑器') && initial.includes('这是你第一次使用'));
+        }
+        if (existingDraft || !titleIsNew) fail('NEW_DRAFT_UNCONFIRMED', 'The editor did not open a blank or provider-initialized draft.');
+      }
       await page.bringToFront();
       await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
       await title.fill(prepared.title);

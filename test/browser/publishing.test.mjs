@@ -47,7 +47,9 @@ for (const platform of ['csdn', 'juejin']) {
       const titleClass = isCsdn ? 'article-bar__title--input' : 'title-input';
       const editorClass = isCsdn ? 'editor__inner' : 'CodeMirror';
       const hostDraftPath = new URL(draftUrl).pathname + new URL(draftUrl).search;
-      const state = url.href === draftUrl ? saved : { title: '', markdown: '' };
+      const state = url.href === draftUrl ? saved : isCsdn
+        ? { title: '【无标题】', markdown: '# 欢迎使用Markdown编辑器\n\n你好！这是你第一次使用 Markdown 编辑器。' }
+        : { title: '', markdown: '' };
       return route.fulfill({ contentType: 'text/html; charset=UTF-8', body:
         '<!doctype html><meta charset="utf-8"><style>pre{min-height:100px}</style>' +
         (isCsdn ? '<div class="article-bar__title-display">输入标题</div>' : '') +
