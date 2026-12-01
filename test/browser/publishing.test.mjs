@@ -27,7 +27,12 @@ for (const platform of ['csdn', 'juejin']) {
         const headers = { 'Access-Control-Allow-Origin': 'https://editor.csdn.net', 'Access-Control-Allow-Headers': 'content-type' };
         if (request.method() === 'OPTIONS') return route.fulfill({ headers, status: 204 });
         const data = request.postDataJSON();
-        drafts++;
+        if (data.pubStatus === 'publish') {
+          assert.equal(String(data.id), id);
+          assert.equal(data.readType, 'public');
+          assert.equal(data.tags, 'fixture-tag');
+          submits++;
+        } else drafts++;
         saved = { title: data.title, markdown: data.markdowncontent };
         return route.fulfill({ headers, json: { code: 200, data: { id } } });
       }
@@ -72,18 +77,23 @@ for (const platform of ['csdn', 'juejin']) {
         (isCsdn ? '<input id="import-markdown-file-input" accept=".md" type="file" hidden>' : '') +
         (isCsdn ? '<button class="navigation_bar_more_actions_trigger">更多操作</button><div class="more-actions-popup" hidden><button id="export-menu">导出</button></div><div class="side-bar__panel--menu" hidden><a id="export-markdown" href="#">导出为 Markdown文件</a></div>' : '') +
         '<button id="save" data-title="保存草稿">保存草稿</button><button id="open">' + (isCsdn ? '发布文章' : '更新') + '</button>' +
-        '<section id="dialog" role="dialog" hidden><button id="submit">' + (isCsdn ? '确认发布' : '更新') + '</button></section><p id="status"></p>' +
+        '<section id="dialog" role="dialog"' + (isCsdn ? ' aria-label="Insert publishArticle"' : '') + ' hidden><button id="submit">' + (isCsdn ? '确认发布' : '更新') + '</button>' +
+        (isCsdn ? '<label><input type="radio" value="public" checked>全部可见</label><div class="mark_selection_title_el_tag"></div><button id="add-tag">添加文章标签</button><div class="mark_selection_box" hidden><input placeholder="请输入文字搜索，Enter键入可添加自定义标签"><ul class="el-autocomplete-suggestion__list"><li>fixture-tag</li></ul><button id="close-picker">关闭</button></div>' : '') +
+        '</section><p id="status"></p>' +
         '<script>const title=document.querySelector("input"), editor=document.querySelector("pre"), status=document.getElementById("status"), dialog=document.getElementById("dialog");' +
         'title.value=' + JSON.stringify(state.title) + '; editor.innerText=' + JSON.stringify(state.markdown) + ';' +
         (isCsdn ? 'const display=document.querySelector(".article-bar__title-display");display.onclick=()=>{display.hidden=true;title.hidden=false;title.focus()};title.onblur=()=>{display.textContent=title.value;title.hidden=true;display.hidden=false};title.onkeydown=e=>{if(e.key==="Enter")title.blur()};' : '') +
         (isCsdn ? 'let imported;const file=document.getElementById("import-markdown-file-input");file.onchange=async()=>{const selected=file.files[0];imported=(await selected.text()).replace(/!\\[.*?\\]\\(.+?\\)/g,"[外链图片转存中...(fixture)]");editor.innerText=imported.split("\\n")[0];title.value=selected.name.slice(0,-3);file.value="";saveDraft().catch(()=>{});};if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id="+new URLSearchParams(location.search).get("articleId"));' : '') +
         (isCsdn ? 'document.querySelector(".navigation_bar_more_actions_trigger").onclick=()=>document.querySelector(".more-actions-popup").hidden=false;document.getElementById("export-menu").onclick=()=>document.querySelector(".side-bar__panel--menu").hidden=false;document.getElementById("export-markdown").onclick=e=>{e.preventDefault();const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([imported],{type:"text/plain"}));link.download=title.value+".md";link.click()};' : '') +
         (isCsdn ? 'function saveDraft(){return fetch(' + JSON.stringify(csdnSaveUrl) + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:title.value,markdowncontent:imported,pubStatus:"draft",status:2})});}' : '') +
+        (isCsdn ? 'const picker=document.querySelector(".mark_selection_box");document.getElementById("add-tag").onclick=()=>picker.hidden=false;document.getElementById("close-picker").onclick=()=>picker.hidden=true;picker.querySelector("li").onclick=()=>{document.querySelector(".mark_selection_title_el_tag").innerHTML=\'<span class="mark_selection_box_el_tag">fixture-tag</span>\'};' : '') +
         'function data(){return {title:title.value, markdown:editor.innerText}}' +
         'async function persist(){await fetch("/fixture/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())}); history.replaceState({}, "", ' + JSON.stringify(hostDraftPath) + ');status.innerText="保存成功";}' +
         (isCsdn ? 'document.getElementById("save").onclick=saveDraft;' : 'document.getElementById("save").onclick=persist;editor.addEventListener("input",persist);') +
         'document.getElementById("open").onclick=()=>dialog.hidden=false;' +
-        'document.getElementById("submit").onclick=async()=>{await fetch("/fixture/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())});dialog.hidden=true;status.innerText="发布成功";const a=document.createElement("a");a.href=' + JSON.stringify(publicUrl) + ';a.innerText="查看文章";document.body.append(a)};</script>',
+        'document.getElementById("submit").onclick=async()=>{await fetch(' + JSON.stringify(isCsdn ? csdnSaveUrl : '/fixture/submit') + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(' +
+        (isCsdn ? '{id:new URLSearchParams(location.search).get("articleId"),title:title.value,markdowncontent:editor.innerText,pubStatus:"publish",status:0,readType:"public",tags:document.querySelector(".mark_selection_box_el_tag")?.textContent}' : 'data()') +
+        ')});dialog.hidden=true;status.innerText="发布成功";const a=document.createElement("a");a.href=' + JSON.stringify(publicUrl) + ';a.innerText="查看文章";document.body.append(a)};</script>',
       });
     });
     const publisher = new CreatorPublisher(config, context);
@@ -98,6 +108,7 @@ for (const platform of ['csdn', 'juejin']) {
       slug: 'fixture', title: 'Fixture 原稿',
       markdown: '## 正文\n\n内容\n\n[原文](' + draftSource + ')\n\n' + imageMarkdown,
       sourceUrl: draftSource, assets: [{ url: draftAsset }],
+      tags: ['fixture-tag'],
     };
     if (isCsdn) {
       await assert.rejects(publisher.probeCsdnImport({ ...article, markdown: inlineImage }), { code: 'EDITOR_FORMAT_MISMATCH' });
@@ -114,11 +125,18 @@ for (const platform of ['csdn', 'juejin']) {
     if (isCsdn) assert.equal(drafts, 1);
     assert.equal(submits, 0);
 
+    if (isCsdn) {
+      const published = await publisher.write(article, receipt, { publish: true, current: firstRead });
+      assert.equal(published.publicUrl, publicUrl);
+      assert.equal((await publisher.read(published)).markdown, article.markdown);
+      assert.equal(submits, 1);
+      assert.equal(drafts, 1);
+    }
     const update = { ...article, markdown: '## 正文\n\n已经更新' };
     const published = await publisher.write(update, receipt, { publish: true, current: firstRead });
     assert.equal(published.id, id);
     assert.equal(published.publicUrl, publicUrl);
     assert.equal((await publisher.read(published)).markdown, update.markdown);
-    assert.equal(submits, 1);
+    assert.equal(submits, isCsdn ? 2 : 1);
   });
 }

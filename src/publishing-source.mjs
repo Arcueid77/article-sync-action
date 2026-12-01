@@ -178,6 +178,7 @@ export function preparePilotArticle(article, config, articles, registry) {
   return {
     slug: article.slug, title: prepared.title, markdown: body, html, assets, sourceUrl,
     sourceHash: article.sourceHash, ...(article.data.series && { series: article.data.series }),
+    ...(config.platform === 'csdn' && Array.isArray(article.data.tags) && { tags: article.data.tags.filter(tag => typeof tag === 'string' && tag.trim()).map(tag => tag.trim()) }),
   };
 }
 

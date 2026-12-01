@@ -1,6 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import { fail } from './errors.mjs';
-import { canonicalMarkdown, editorAddress, publishedAddress } from './publishing-source.mjs';
+import { canonicalMarkdown, editorAddress, publishedAddress, samePilotBody } from './publishing-source.mjs';
 import { withTimeout } from './browser-timeout.mjs';
 
 const definitions = {
@@ -288,30 +288,119 @@ export class CreatorPublisher {
     const address = editorAddress(this.config.platform, entry.editorUrl);
     if (!address) fail('EDITOR_BINDING_REQUIRED', 'The native draft/edit address must be recorded first.');
     return this.withPage(async page => {
-      const csdn = this.config.platform === 'csdn';
-      const remote = csdn ? page.waitForResponse(response => {
-        const url = new URL(response.url());
-        return response.request().method() === 'GET'
-          && url.origin === 'https://bizapi.csdn.net'
-          && url.pathname === '/blog-console-api/v3/editor/getArticle'
-          && url.searchParams.get('id') === entry.id;
-      }, { timeout: 16000 }).catch(() => null) : null;
+      if (this.config.platform === 'csdn') return this.openCsdnArticle(page, entry);
       await this.go(page, address);
       if (editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
       if (this.editorId(address) !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator editor ID did not match.');
-      if (csdn) {
-        const response = await remote;
-        const result = response?.ok() ? await response.json().catch(() => null) : null;
-        const saved = result?.data;
-        if (result?.code !== 200 || String(saved?.article_id) !== entry.id || !saved?.title || typeof saved.markdowncontent !== 'string') {
-          fail('EDITOR_READ_UNCONFIRMED', 'CSDN did not confirm the stored Markdown under this editor ID.');
-        }
-        return { id: entry.id, title: saved.title, markdown: saved.markdowncontent, editorUrl: address, publicUrl: entry.publicUrl };
-      }
       const { title, editor } = await this.controls(page);
       if (!await title.inputValue()) fail('EDITOR_UNCONFIRMED', 'The server draft has not loaded its title.');
       return { id: entry.id, title: await title.inputValue(), markdown: await this.value(editor), editorUrl: address, publicUrl: entry.publicUrl };
     });
+  }
+
+  async openCsdnArticle(page, entry) {
+    const address = editorAddress('csdn', entry.editorUrl);
+    if (!address || this.editorId(address) !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The CSDN editor ID does not match.');
+    const remote = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET'
+        && url.origin === 'https://bizapi.csdn.net'
+        && url.pathname === '/blog-console-api/v3/editor/getArticle'
+        && url.searchParams.get('id') === entry.id;
+    }, { timeout: 16000 }).catch(() => null);
+    await this.go(page, address);
+    if (editorAddress('csdn', page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'CSDN opened a different editor.');
+    const response = await remote;
+    const result = response?.ok() ? await response.json().catch(() => null) : null;
+    const saved = result?.data;
+    if (result?.code !== 200 || String(saved?.article_id) !== entry.id || !saved?.title || typeof saved.markdowncontent !== 'string') {
+      fail('EDITOR_READ_UNCONFIRMED', 'CSDN did not confirm the stored Markdown under this editor ID.');
+    }
+    return { id: entry.id, title: saved.title, markdown: saved.markdowncontent, editorUrl: address, publicUrl: entry.publicUrl };
+  }
+
+  async publishCsdn(page, prepared, entry) {
+    const trigger = page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
+    const dialog = page.getByRole('dialog', { name: 'Insert publishArticle' });
+    try {
+      await trigger.click({ timeout: 15000 });
+      await dialog.waitFor({ state: 'visible', timeout: 25000 });
+    } catch {
+      fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not show its publication form.');
+    }
+    if (await dialog.getByText(/我已阅读|同意.*协议|安全验证|验证码|实名认证/).filter({ visible: true }).count()) {
+      fail('USER_ACTION_REQUIRED', 'The CSDN publication form requires an account or agreement action.');
+    }
+    const audience = dialog.locator('input[type="radio"][value="public"]');
+    if (await audience.count() !== 1 || !await audience.isChecked()) {
+      fail('PUBLISH_FORM_UNCONFIRMED', 'The CSDN article is not set to public.');
+    }
+    const backup = dialog.locator('.gitcode-box input[type="checkbox"]');
+    if (await backup.count() === 1 && await backup.isChecked()) {
+      await dialog.locator('.gitcode-box .el-checkbox').click({ timeout: 5000 });
+      if (await backup.isChecked()) fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN still has GitCode backup selected.');
+    }
+    const selectedTags = dialog.locator('.mark_selection_title_el_tag .mark_selection_box_el_tag');
+    const addTag = dialog.getByRole('button', { name: '添加文章标签' });
+    if (!await selectedTags.count() && await addTag.isVisible()) {
+      await addTag.click({ timeout: 6000 });
+      const picker = dialog.locator('.mark_selection_box');
+      const search = picker.getByPlaceholder(/请输入文字搜索/);
+      const candidates = [...new Set([...(prepared.tags ?? []), '人工智能'])];
+      for (const tag of candidates) {
+        await search.fill(tag, { timeout: 5000 });
+        const options = picker.locator('.el-autocomplete-suggestion__list li');
+        const exact = options.filter({ hasText: new RegExp('^\\s*' + tag.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&') + '\\s*$', 'i') });
+        if (await exact.first().waitFor({ state: 'visible', timeout: 2400 }).then(() => true, () => false)) {
+          await exact.first().click({ timeout: 5000 });
+          break;
+        }
+      }
+      if (await picker.isVisible()) await picker.getByRole('button', { name: '关闭' }).click({ timeout: 5000 });
+      if (!await selectedTags.count()) fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not accept a publication tag.');
+    }
+    const submit = dialog.getByRole('button', { name: this.ui.confirm }).filter({ visible: true });
+    if (await submit.count() !== 1 || !await submit.isEnabled()) fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not offer one enabled publish button.');
+
+    let sent;
+    let rejected = false;
+    await page.route(isCsdnDraftSave, route => {
+      const request = route.request();
+      if (request.method() !== 'POST') return route.fallback();
+      let body;
+      try { body = request.postDataJSON(); } catch { /* An unreadable request is unsafe to submit. */ }
+      if (body?.pubStatus === 'draft') return route.abort('blockedbyclient');
+      if (sent || String(body?.id) !== entry.id || body.title !== prepared.title || body.pubStatus !== 'publish' ||
+          body.status !== 0 || body.readType !== 'public' || Number(body.sync_git_code ?? 0) !== 0 ||
+          typeof body.markdowncontent !== 'string' || !body.markdowncontent.trim() ||
+          /\[外链图片转存(?:中|失败)|img-home\.csdnimg\.cn\/images\/20230724024159\.png\?origin_url=/.test(body.markdowncontent)) {
+        rejected = true;
+        return route.abort('blockedbyclient');
+      }
+      sent = request;
+      return route.fallback();
+    });
+    const receipt = page.waitForResponse(response =>
+      response.request() === sent && isCsdnDraftSave(new URL(response.url())), { timeout: 60000 })
+      .catch(() => null);
+    await submit.click({ timeout: 8000 }).catch(() => {});
+    const response = await receipt;
+    const result = response ? await response.json().catch(() => null) : null;
+    if (response?.status() === 401 || result?.code === 401) fail('AUTH_REQUIRED', 'CSDN rejected the creator session.');
+    if ([403, 429].includes(response?.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'CSDN refused the publication request.');
+    if (!sent) {
+      console.log(JSON.stringify({ event: 'csdn_publish_not_sent', rejected, formVisible: await dialog.isVisible() }));
+      fail('PUBLISH_FORM_UNCONFIRMED', 'No matching public CSDN submission was sent.');
+    }
+    if (response?.ok() && result?.code === 200 && String(result?.data?.id) !== entry.id) {
+      fail('ARTICLE_IDENTITY_UNCONFIRMED', 'CSDN returned a different article ID.');
+    }
+    console.log(JSON.stringify({
+      event: 'csdn_publish_response', id: entry.id, status: response?.status() ?? null,
+      providerCode: Number.isInteger(result?.code) ? result.code : null,
+    }));
+    const publicUrl = publishedAddress(this.config, 'https://blog.csdn.net/' + this.config.author + '/article/details/' + entry.id);
+    return { id: entry.id, editorUrl: entry.editorUrl, publicUrl };
   }
 
   async write(prepared, entry, { publish, current, onAllocated }) {
@@ -351,11 +440,14 @@ export class CreatorPublisher {
       }
 
       const address = entry?.editorUrl ?? this.ui.composer;
-      await this.go(page, address);
+      const storedCsdn = csdn && entry?.id ? await this.openCsdnArticle(page, entry) : null;
+      if (!storedCsdn) await this.go(page, address);
       if (entry?.editorUrl && editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
+      if (storedCsdn && current && !samePilotBody(current, storedCsdn)) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The CSDN draft changed after the verification read.');
+      if (storedCsdn && publish && samePilotBody(prepared, storedCsdn)) return this.publishCsdn(page, prepared, entry);
       let { title, editor } = await this.controls(page);
       const storedTitle = await title.inputValue();
-      if (current && (current.title !== storedTitle || canonicalMarkdown(current.markdown) !== canonicalMarkdown(await this.value(editor)))) {
+      if (!storedCsdn && current && (current.title !== storedTitle || canonicalMarkdown(current.markdown) !== canonicalMarkdown(await this.value(editor)))) {
         fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The native editor changed after the verification read.');
       }
       const origin = new URL(page.url()).origin;
@@ -392,7 +484,6 @@ export class CreatorPublisher {
         }
       }
 
-      let createdEditor;
       if (csdn && (newCsdnDraft || !publish)) {
         const save = page.locator('button[data-title="保存草稿"]').filter({ visible: true });
         if (await save.count() !== 1 || !await save.isEnabled()) fail('DRAFT_CONTROL_UNCONFIRMED', 'CSDN does not show an enabled native save button.');
@@ -406,6 +497,7 @@ export class CreatorPublisher {
           const response = await receipt;
           const result = response ? await response.json().catch(() => null) : null;
           const id = result?.data?.id;
+          let createdEditor;
           if (response?.ok() && result?.code === 200 && (typeof id !== 'number' || Number.isSafeInteger(id)) && /^[1-9]\d{0,30}$/.test(String(id))) {
             createdEditor = this.ui.composer + '?articleId=' + id;
           } else if (!response && sentCsdnSave) {
@@ -425,9 +517,13 @@ export class CreatorPublisher {
             if (prompt) fail('USER_ACTION_REQUIRED', 'CSDN requests an account action before saving.');
             fail('DRAFT_SAVE_UNKNOWN', 'CSDN did not return an exact new draft ID.');
           }
-          const createdId = this.editorId(createdEditor);
-          await onAllocated?.({ id: createdId, editorUrl: createdEditor });
-          if (!publish) return { id: createdId, editorUrl: createdEditor };
+          const created = { id: this.editorId(createdEditor), editorUrl: createdEditor };
+          await onAllocated?.(created);
+          if (!publish) return created;
+          await page.unroute(isCsdnDraftSave, guardCsdnSave);
+          const stored = await this.openCsdnArticle(page, created);
+          if (!samePilotBody(prepared, stored)) fail('PUBLISH_FORM_UNCONFIRMED', 'The new CSDN draft differs from the intended article.');
+          return this.publishCsdn(page, prepared, created);
         }
       }
       if (this.config.platform === 'juejin') {
@@ -441,12 +537,11 @@ export class CreatorPublisher {
         edited = editorAddress(this.config.platform, page.url());
       }
       if (!edited) fail('DRAFT_SAVE_UNKNOWN', 'The saved editor did not expose its exact draft address.');
-      if (createdEditor && edited !== createdEditor) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor URL did not match the CSDN draft receipt.');
       const id = this.editorId(edited);
       if (entry?.id && id !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor changed the article ID.');
-      if (createdEditor) await page.unroute(isCsdnDraftSave, guardCsdnSave);
-      else await onAllocated?.({ id, editorUrl: edited });
+      await onAllocated?.({ id, editorUrl: edited });
       if (!publish) return { id, editorUrl: edited };
+      if (csdn) return this.publishCsdn(page, prepared, { id, editorUrl: edited, publicUrl: entry?.publicUrl });
 
       const trigger = page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
       if (await trigger.count() !== 1 || !await trigger.isEnabled()) fail('PUBLISH_FORM_UNCONFIRMED', 'The native publication form did not open.');

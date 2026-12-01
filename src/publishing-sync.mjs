@@ -137,8 +137,14 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
           delete registry.articles[slug];
           await store.save(registry);
         }
-        if (previous && ['PUBLISH_FORM_UNCONFIRMED', 'USER_ACTION_REQUIRED'].includes(error.code)) {
-          registry.articles[slug] = previous;
+        if (['PUBLISH_FORM_UNCONFIRMED', 'USER_ACTION_REQUIRED'].includes(error.code) && (previous || config.platform === 'csdn' && row.id)) {
+          // CSDN can save and bind a new draft before opening its publish form.
+          // A form failure before submission must leave the bound draft reusable.
+          if (previous) registry.articles[slug] = previous;
+          else {
+            row.stage = 'draft';
+            delete row.pending;
+          }
           await store.save(registry);
         }
         throw error;
