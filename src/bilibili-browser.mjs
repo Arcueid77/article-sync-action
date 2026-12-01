@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { describeHtml, escapeHtml, fail, normalizeText, writeJson } from './core.mjs';
-import { bilibiliClipboardHtml, bilibiliImageUrl, compareBilibiliArticle, decimalId, materializeBilibiliImages, publicBilibiliUrl } from './bilibili.mjs';
+import { bilibiliClipboardHtml, bilibiliImageIdentity, bilibiliImageUrl, compareBilibiliArticle, decimalId, materializeBilibiliImages, publicBilibiliUrl } from './bilibili.mjs';
 
 export function exactJson(text) {
   return JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, token => /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? JSON.stringify(token) : token));
@@ -68,7 +68,7 @@ function matchesPublishedUpdate(request, published, controls, title) {
   const cover = opus?.article?.cover?.[0]?.url;
   return target && !Object.hasOwn(data, 'draft_id_str') && opus?.title === title
     && String(opus.article?.list_id) === controls.collectionId
-    && (cover ? bilibiliImageUrl(cover) === controls.cover && controls.cover !== null : controls.cover === null)
+    && (cover ? bilibiliImageIdentity(cover) === bilibiliImageIdentity(controls.cover) && controls.cover !== null : controls.cover === null)
     && data.opus_req?.option?.private_pub === undefined && data.opus_req?.option?.only_fans === undefined;
 }
 

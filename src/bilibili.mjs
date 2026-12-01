@@ -20,6 +20,14 @@ export function bilibiliImageUrl(value) {
   } catch { return null; }
 }
 
+export function bilibiliImageIdentity(value) {
+  const canonical = bilibiliImageUrl(value);
+  if (!canonical) return null;
+  const url = new URL(canonical);
+  // The public renderer selects a CDN shard independently of the upload URL.
+  return /^i[0-2].hdslb.com$/.test(url.hostname) ? 'https://i0.hdslb.com' + url.pathname : canonical;
+}
+
 export function validateBilibiliConfig(config) {
   sourceSettings(config);
   if (config.version !== 1 || config.platform !== 'bilibili' || !decimalId(config.authorMid) || !config.articles || Array.isArray(config.articles)) fail('CONFIG_INVALID', 'Bilibili requires a platform, expected authorMid and article mappings.');
@@ -224,7 +232,7 @@ export function compareBilibiliArticle(expected, actual) {
   const a = describeHtml(normalizeBilibiliHtml(expected.html)), b = describeHtml(normalizeBilibiliHtml(actual.html));
   const checks = { title: expected.title === actual.title };
   for (const key of ['text', 'headings', 'code', 'links', 'tables', 'subtitles', 'lists', 'formats']) checks[key] = JSON.stringify(a[key]) === JSON.stringify(b[key]);
-  const images = value => value.map(bilibiliImageUrl);
+  const images = value => value.map(bilibiliImageIdentity);
   checks.images = b.images.every(value => bilibiliImageUrl(value)) && JSON.stringify(images(a.images)) === JSON.stringify(images(b.images)) && actual.imagesLoaded !== false;
   return { ok: Object.values(checks).every(Boolean), checks };
 }

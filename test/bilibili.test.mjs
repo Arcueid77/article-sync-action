@@ -36,6 +36,18 @@ test('public Bilibili responsive image addresses preserve their native CDN ident
   assert.equal(bilibiliImageUrl('//external.example/bfs/new_dyn/fixture.png'), null);
 });
 
+test('Bilibili public images can move between first-party CDN shards', () => {
+  const original = 'https://i0.hdslb.com/bfs/new_dyn/diagram.png';
+  const publicPage = 'https://www.bilibili.com/opus/42';
+  const expected = { title: '图片', html: '<p><img src="' + original + '"></p>' };
+  const compare = src => comparePublishedBilibiliArticle(expected, {
+    ...expected, publicUrl: publicPage, html: expected.html.replace(original, src), imagesLoaded: true,
+  });
+  assert.equal(compare('//i2.hdslb.com/bfs/new_dyn/diagram.png@1192w.webp').ok, true);
+  assert.equal(compare('//i2.hdslb.com/bfs/new_dyn/different.png').ok, false);
+  assert.equal(compare('//other.hdslb.com/bfs/new_dyn/diagram.png').ok, false);
+});
+
 test('Bilibili rendering keeps adjacent lists separate and keeps one authored navigation link', () => {
   const c = config();
   c.articles.first = { id: '42', enabled: true, published: true, publicUrl: 'https://www.bilibili.com/opus/4200' };
