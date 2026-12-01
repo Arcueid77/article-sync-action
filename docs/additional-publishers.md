@@ -15,11 +15,11 @@
 
 博客园从[博客设置](https://i.cnblogs.com/settings#enableServiceAccess)开启 MetaWeblog 并获取访问令牌。如果 MetaWeblog 登录名和博客名不同，设置 `CNBLOGS_LOGIN`。DEV 的 API Key 在[账号扩展设置](https://dev.to/settings/extensions)生成。
 
-CSDN 和掘金的登录可以由用户在专用浏览器中完成。带 `--github-repo` 时，登录态直接交给对应 GitHub Secret，终端只显示结果。把示例作者和仓库换成实际身份。
+CSDN 和掘金可在专用浏览器中扫码。程序核对登录账号，带 `--github-repo` 时会保存对应的 GitHub Secret 和作者变量。需要核对指定账号时可以加 `--author`。
 
 ```sh
-npm run auth -- --platform csdn --author YOUR_CSDN_ID --github-repo OWNER/CONTENT_REPO
-npm run auth -- --platform juejin --author YOUR_JUEJIN_USER_ID --github-repo OWNER/CONTENT_REPO
+npm run auth -- --platform csdn --github-repo OWNER/CONTENT_REPO
+npm run auth -- --platform juejin --github-repo OWNER/CONTENT_REPO
 ```
 
 ## 预览和发布

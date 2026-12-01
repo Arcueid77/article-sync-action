@@ -45,26 +45,34 @@ export class CreatorPublisher {
       const cookies = await this.context.cookies('https://mp.csdn.net');
       const owner = cookies.find(cookie => cookie.name === 'UserName')?.value;
       if (!owner) fail('AUTH_REQUIRED', 'The CSDN creator account is not signed in.');
-      if (owner.toLowerCase() !== this.config.author.toLowerCase()) fail('AUTHOR_MISMATCH', 'The CSDN creator account does not match.');
+      if (!/^[\w-]{1,64}$/.test(owner)) fail('AUTHOR_UNCONFIRMED', 'CSDN returned an unrecognized account identifier.');
+      if (this.config.author && owner.toLowerCase() !== this.config.author.toLowerCase()) fail('AUTHOR_MISMATCH', 'The CSDN creator account does not match.');
       const pageReady = page.getByPlaceholder('请输入标题关键词', { exact: true }).or(page.locator(this.ui.title)).filter({ visible: true }).first();
       await pageReady.waitFor({ state: 'visible', timeout: 10000 }).catch(() => fail('AUTH_REQUIRED', 'The CSDN creator controls are unavailable.'));
-      return;
+      return owner;
     }
     const header = page.locator('header, .main-header, .main-navigator, .creator-header');
-    const profile = header.locator('a[href="/user/' + this.config.author + '"], a[href^="https://juejin.cn/user/' + this.config.author + '"]').filter({ visible: true });
+    const profile = header.locator('a[href^="/user/"], a[href^="https://juejin.cn/user/"]').filter({ visible: true });
     if (!await profile.count()) {
       const avatar = header.locator('[class="avatar"], [class="avatar-wrapper"], .user-dropdown').filter({ visible: true }).first();
       if (await avatar.count()) await avatar.hover({ timeout: 2500 }).catch(() => {});
     }
     await profile.first().waitFor({ state: 'visible', timeout: 7000 }).catch(() => fail('AUTHOR_UNCONFIRMED', 'Cannot confirm the signed-in 掘金 profile in the creator header.'));
-    const path = new URL(await profile.first().getAttribute('href'), page.url()).pathname;
-    if (path !== '/user/' + this.config.author && !path.startsWith('/user/' + this.config.author + '/')) fail('AUTHOR_MISMATCH', 'The 掘金 creator account does not match.');
+    const ids = await profile.evaluateAll(links => links.flatMap(link => {
+      const url = new URL(link.href);
+      const result = /^\/user\/([1-9]\d{3,30})(?:\/|$)/.exec(url.pathname);
+      return url.origin === 'https://juejin.cn' && result ? [result[1]] : [];
+    }));
+    const owners = [...new Set(ids)];
+    if (owners.length !== 1) fail('AUTHOR_UNCONFIRMED', 'The 掘金 creator header did not identify one logged-in account.');
+    if (this.config.author && owners[0] !== this.config.author) fail('AUTHOR_MISMATCH', 'The 掘金 creator account does not match.');
+    return owners[0];
   }
 
   async assertAuthor() {
-    await this.withPage(async page => {
+    return this.withPage(async page => {
       await this.go(page, this.ui.lists.at(-1));
-      await this.authorOn(page);
+      return this.authorOn(page);
     });
   }
 

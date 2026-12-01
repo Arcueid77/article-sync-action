@@ -12,7 +12,7 @@ const { values } = parseArgs({ options: { platform: { type: 'string', default: '
 const platform = values.platform;
 const creator = platform === 'csdn' || platform === 'juejin';
 if (!['zhihu', 'bilibili', 'csdn', 'juejin'].includes(platform)) fail('CONFIG_INVALID', 'Invalid browser publisher platform.');
-if (!(['bilibili', 'juejin'].includes(platform) ? /^[1-9]\d{0,29}$/ : /^[a-zA-Z0-9_-]+$/).test(values.author ?? '')) fail('CONFIG_INVALID', '--author must match the selected platform account identifier.');
+if ((!creator || values.author) && !(['bilibili', 'juejin'].includes(platform) ? /^[1-9]\d{0,29}$/ : /^[a-zA-Z0-9_-]+$/).test(values.author ?? '')) fail('CONFIG_INVALID', '--author must match the selected platform account identifier.');
 const domains = { zhihu: 'zhihu.com', bilibili: 'bilibili.com', csdn: 'csdn.net', juejin: 'juejin.cn' };
 const domain = domains[platform];
 const onlyPlatform = host => host === domain || host.endsWith('.' + domain);
@@ -31,6 +31,7 @@ if (output) {
   await fs.mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
 }
 const browser = await chromium.launch({ headless: false });
+let confirmedAuthor = values.author;
 try {
   const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
@@ -56,7 +57,7 @@ try {
     while (Date.now() < deadline) {
       const cookies = await context.cookies(loginPages[platform]);
       if (cookies.some(cookie => /^(UserName|sessionid|sessionid_ss|sid_guard)$/.test(cookie.name))) {
-        try { await publisher.assertAuthor(); confirmed = true; break; }
+        try { confirmedAuthor = await publisher.assertAuthor(); confirmed = true; break; }
         catch (error) { if (error.code === 'AUTHOR_MISMATCH') throw error; }
       }
       await new Promise(resolve => setTimeout(resolve, 3500));
@@ -74,6 +75,15 @@ try {
   const serialized = JSON.stringify(state);
   if (output) await fs.writeFile(output, serialized, { mode: 0o600 });
   if (repository) {
+    const authorVariable = platform.toUpperCase() + '_AUTHOR';
+    if (creator) {
+      let variables;
+      try {
+        variables = JSON.parse(execFileSync('gh', ['variable', 'list', '--repo', repository, '--json', 'name,value'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 }));
+      } catch { fail('AUTH_SECRET_SAVE_FAILED', 'Could not read the configured GitHub account before saving the session.'); }
+      const prior = variables.find(variable => variable.name === authorVariable)?.value;
+      if (prior && prior !== confirmedAuthor) fail('AUTHOR_MISMATCH', 'The scanned account differs from the account configured in GitHub.');
+    }
     await new Promise((resolve, reject) => {
       const child = spawn('gh', ['secret', 'set', secretName, '--repo', repository], { shell: false, stdio: ['pipe', 'ignore', 'pipe'] });
       const rejected = () => reject(Object.assign(new Error('The GitHub secret could not be saved.'), { code: 'AUTH_SECRET_SAVE_FAILED' }));
@@ -83,8 +93,13 @@ try {
       child.on('exit', code => code === 0 ? resolve() : rejected());
       child.stdin.end(serialized);
     });
+    if (creator) {
+      try { execFileSync('gh', ['variable', 'set', authorVariable, '--repo', repository, '--body', confirmedAuthor], { stdio: 'ignore', timeout: 15000 }); }
+      catch { fail('AUTH_SECRET_SAVE_FAILED', 'The session was saved, but the GitHub author variable was not recorded.'); }
+    }
     console.log(`已安全保存 GitHub Actions Secret：${secretName}。`);
   }
+  if (creator) console.log('已核对创作者账号 ' + confirmedAuthor + '。');
   if (output) console.log(`登录态已保存到：${output}（内容不会打印）。`);
 } catch (error) {
   console.error(error.code ?? 'AUTH_CAPTURE_FAILED');

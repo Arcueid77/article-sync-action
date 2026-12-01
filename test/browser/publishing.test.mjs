@@ -55,7 +55,8 @@ for (const platform of ['csdn', 'juejin']) {
       });
     });
     const publisher = new CreatorPublisher(config, context);
-    await publisher.assertAuthor();
+    assert.equal(await publisher.assertAuthor(), author);
+    assert.equal(await new CreatorPublisher({ ...config, author: undefined }, context).assertAuthor(), author);
     assert.deepEqual(await publisher.inventory(), []);
     const article = { title: 'Fixture 原稿', markdown: '## 正文\n\n内容' };
     let persisted;
