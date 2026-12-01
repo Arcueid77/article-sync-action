@@ -14,14 +14,23 @@ for (const platform of ['csdn', 'juejin']) {
     const id = isCsdn ? '1234567' : '9234567890123456';
     const draftUrl = isCsdn ? 'https://editor.csdn.net/md/?articleId=' + id : 'https://juejin.cn/editor/drafts/' + id;
     const publicUrl = isCsdn ? 'https://blog.csdn.net/' + author + '/article/details/' + id : 'https://juejin.cn/post/9323456789012345';
+    const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle';
     const config = pilotConfig({
       version: 1, blogUrl: 'https://blog.example', stateBranch: 'dev/article-state',
       allowPublish: true, assetHosts: ['blog.example'],
     }, platform, author);
     if (isCsdn) await context.addCookies([{ name: 'UserName', value: author, domain: '.csdn.net', path: '/' }]);
-    let saved = { title: '', markdown: '' }, submits = 0;
+    let saved = { title: '', markdown: '' }, drafts = 0, submits = 0;
     await context.route('https://**/*', async route => {
       const request = route.request(), url = new URL(request.url());
+      if (url.href === csdnSaveUrl) {
+        const headers = { 'Access-Control-Allow-Origin': 'https://editor.csdn.net', 'Access-Control-Allow-Headers': 'content-type' };
+        if (request.method() === 'OPTIONS') return route.fulfill({ headers, status: 204 });
+        const data = request.postDataJSON();
+        drafts++;
+        saved = { title: data.title, markdown: data.markdowncontent };
+        return route.fulfill({ headers, json: { code: 200, data: { id } } });
+      }
       if (url.pathname === '/fixture/save') {
         saved = request.postDataJSON();
         return route.fulfill({ json: { saved: true } });
@@ -61,15 +70,18 @@ for (const platform of ['csdn', 'juejin']) {
         (isCsdn ? '<div class="article-bar__title-display">输入标题</div>' : '') +
         '<input class="' + titleClass + '"' + (isCsdn ? ' hidden' : '') + '><pre class="' + editorClass + '" contenteditable="true"></pre>' +
         (isCsdn ? '<input id="import-markdown-file-input" accept=".md" type="file" hidden>' : '') +
+        (isCsdn ? '<button class="navigation_bar_more_actions_trigger">更多操作</button><div class="more-actions-popup" hidden><button id="export-menu">导出</button></div><div class="side-bar__panel--menu" hidden><a id="export-markdown" href="#">导出为 Markdown文件</a></div>' : '') +
         '<button id="save" data-title="保存草稿">保存草稿</button><button id="open">' + (isCsdn ? '发布文章' : '更新') + '</button>' +
         '<section id="dialog" role="dialog" hidden><button id="submit">' + (isCsdn ? '确认发布' : '更新') + '</button></section><p id="status"></p>' +
         '<script>const title=document.querySelector("input"), editor=document.querySelector("pre"), status=document.getElementById("status"), dialog=document.getElementById("dialog");' +
         'title.value=' + JSON.stringify(state.title) + '; editor.innerText=' + JSON.stringify(state.markdown) + ';' +
-        (isCsdn ? 'const display=document.querySelector(".article-bar__title-display");display.onclick=()=>{display.hidden=true;title.hidden=false;title.focus()};title.onblur=()=>{title.hidden=true;display.hidden=false};' : '') +
-        (isCsdn ? 'const file=document.getElementById("import-markdown-file-input");file.onchange=async()=>{editor.innerText=await file.files[0].text();title.value=file.files[0].name;file.value="";};if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id="+new URLSearchParams(location.search).get("articleId"));' : '') +
+        (isCsdn ? 'const display=document.querySelector(".article-bar__title-display");display.onclick=()=>{display.hidden=true;title.hidden=false;title.focus()};title.onblur=()=>{display.textContent=title.value;title.hidden=true;display.hidden=false};title.onkeydown=e=>{if(e.key==="Enter")title.blur()};' : '') +
+        (isCsdn ? 'let imported;const file=document.getElementById("import-markdown-file-input");file.onchange=async()=>{const selected=file.files[0];imported=await selected.text();editor.innerText=imported.split("\\n")[0];title.value=selected.name.slice(0,-3);file.value="";saveDraft().catch(()=>{});};if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id="+new URLSearchParams(location.search).get("articleId"));' : '') +
+        (isCsdn ? 'document.querySelector(".navigation_bar_more_actions_trigger").onclick=()=>document.querySelector(".more-actions-popup").hidden=false;document.getElementById("export-menu").onclick=()=>document.querySelector(".side-bar__panel--menu").hidden=false;document.getElementById("export-markdown").onclick=e=>{e.preventDefault();const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([imported],{type:"text/plain"}));link.download=title.value+".md";link.click()};' : '') +
+        (isCsdn ? 'function saveDraft(){return fetch(' + JSON.stringify(csdnSaveUrl) + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:title.value,markdowncontent:imported,pubStatus:"draft",status:2})});}' : '') +
         'function data(){return {title:title.value, markdown:editor.innerText}}' +
         'async function persist(){await fetch("/fixture/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())}); history.replaceState({}, "", ' + JSON.stringify(hostDraftPath) + ');status.innerText="保存成功";}' +
-        'document.getElementById("save").onclick=persist;' + (isCsdn ? '' : 'editor.addEventListener("input",persist);') +
+        (isCsdn ? 'document.getElementById("save").onclick=saveDraft;' : 'document.getElementById("save").onclick=persist;editor.addEventListener("input",persist);') +
         'document.getElementById("open").onclick=()=>dialog.hidden=false;' +
         'document.getElementById("submit").onclick=async()=>{await fetch("/fixture/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())});dialog.hidden=true;status.innerText="发布成功";const a=document.createElement("a");a.href=' + JSON.stringify(publicUrl) + ';a.innerText="查看文章";document.body.append(a)};</script>',
       });
@@ -85,12 +97,18 @@ for (const platform of ['csdn', 'juejin']) {
       markdown: '## 正文\n\n内容\n\n[原文](' + draftSource + ')\n\n![截图](' + draftAsset + ')',
       sourceUrl: draftSource, assets: [{ url: draftAsset }],
     };
+    if (isCsdn) {
+      assert.equal(await publisher.probeCsdnImport(article), true);
+      assert.equal(drafts, 0);
+    }
     let persisted;
     const receipt = await publisher.write(article, undefined, { publish: false, onAllocated: async value => { persisted = value; } });
     assert.equal(receipt.editorUrl, draftUrl);
     assert.equal(persisted.id, id);
     const firstRead = await publisher.read(receipt);
+    assert.equal(firstRead.title, article.title);
     assert.equal(firstRead.markdown, article.markdown);
+    if (isCsdn) assert.equal(drafts, 1);
     assert.equal(submits, 0);
 
     const update = { ...article, markdown: '## 正文\n\n已经更新' };

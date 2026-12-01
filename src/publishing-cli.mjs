@@ -135,7 +135,10 @@ try {
     catch (error) { report.status = 'failed'; report.code ??= error.code; }
   }
   await writeJson(path.join(output, 'report.json'), report);
-  for (const item of report.articles) console.log(item.slug + ': ' + item.status + (item.code ? ' (' + item.code + ')' : ''));
+  for (const item of report.articles) {
+    const detail = item.code ?? (item.importVerified ? 'native Markdown export matched' : '');
+    console.log(item.slug + ': ' + item.status + (detail ? ' (' + detail + ')' : ''));
+  }
   if (report.code) console.error(report.code);
   if (report.status === 'failed') process.exitCode = 1;
 }

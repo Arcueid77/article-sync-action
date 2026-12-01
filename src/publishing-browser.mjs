@@ -1,3 +1,4 @@
+import { readFile, stat } from 'node:fs/promises';
 import { fail } from './errors.mjs';
 import { canonicalMarkdown, editorAddress, publishedAddress } from './publishing-source.mjs';
 import { withTimeout } from './browser-timeout.mjs';
@@ -20,6 +21,8 @@ const definitions = {
     confirm: /^(提交审核|确认发布|更新)$/,
   },
 };
+const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle';
+const csdnImportControl = 'input#import-markdown-file-input[type="file"][accept=".md"]';
 
 export class CreatorPublisher {
   constructor(config, context) { this.config = config; this.context = context; this.ui = definitions[config.platform]; }
@@ -214,6 +217,60 @@ export class CreatorPublisher {
     return editor.evaluate(node => node.CodeMirror?.getValue() ?? node.innerText);
   }
 
+  async importCsdnDraft(page, prepared, { editor, title }) {
+    const location = new URL(page.url());
+    const composer = new URL(this.ui.composer);
+    const initialTitle = (await title.inputValue()).trim();
+    const initialBody = canonicalMarkdown(await this.value(editor));
+    const tutorial = initialTitle === '【无标题】'
+      && (!initialBody || (initialBody.includes('# 欢迎使用Markdown编辑器') && initialBody.includes('这是你第一次使用')));
+    if (location.origin !== composer.origin || !/^\/md\/?$/.test(location.pathname) || location.searchParams.has('articleId')
+        || !(tutorial || (!initialTitle && !initialBody))) {
+      fail('NEW_DRAFT_UNCONFIRMED', 'CSDN did not open a new, unbound Markdown document.');
+    }
+
+    const file = page.locator(csdnImportControl);
+    const filename = prepared.slug + '.md';
+    if (await file.count() !== 1) fail('EDITOR_IMPORT_CONTROL_UNCONFIRMED', 'CSDN did not expose one Markdown file input.');
+    await file.setInputFiles({ name: filename, mimeType: 'text/markdown', buffer: Buffer.from(prepared.markdown, 'utf8') });
+    await page.waitForFunction(({ selector, titleSelector, slug }) =>
+      document.querySelector(selector)?.value === '' && document.querySelector(titleSelector)?.value === slug,
+    { selector: csdnImportControl, titleSelector: this.ui.title, slug: prepared.slug }, { timeout: 12000 })
+      .catch(() => fail('EDITOR_IMPORT_STATE_UNCONFIRMED', 'CSDN did not switch to the imported Markdown document.'));
+
+    const more = page.locator('button.navigation_bar_more_actions_trigger').filter({ visible: true });
+    const exportMenu = page.locator('.more-actions-popup').getByRole('button', { name: '导出', exact: true });
+    const exportMarkdown = page.locator('.side-bar__panel--menu').getByText(/^导出为\s*Markdown\s*文件$/);
+    try {
+      await more.click({ timeout: 8000 });
+      await exportMenu.click({ timeout: 8000 });
+      await exportMarkdown.waitFor({ state: 'visible', timeout: 8000 });
+    } catch {
+      fail('EDITOR_EXPORT_CONTROL_UNCONFIRMED', 'CSDN did not expose its native Markdown export.');
+    }
+    const download = await Promise.all([
+      page.waitForEvent('download', { timeout: 15000 }),
+      exportMarkdown.click({ timeout: 8000 }),
+    ]).then(([result]) => result, () => fail('EDITOR_EXPORT_UNCONFIRMED', 'CSDN did not download the native Markdown export.'));
+    if (download.suggestedFilename() !== filename) fail('EDITOR_EXPORT_ID_MISMATCH', 'CSDN exported a different document.');
+    const exported = await withTimeout(download.path(), 8000, 'EDITOR_EXPORT_UNCONFIRMED', 'csdn.download.path');
+    if ((await stat(exported)).size > 5_242_880) fail('EDITOR_EXPORT_UNCONFIRMED', 'The Markdown export exceeded the editor file limit.');
+    if (canonicalMarkdown(await readFile(exported, 'utf8')) !== canonicalMarkdown(prepared.markdown)) {
+      fail('EDITOR_FORMAT_MISMATCH', 'The Markdown exported by CSDN differs from the source.');
+    }
+  }
+
+  async probeCsdnImport(prepared) {
+    return this.withPage(async page => {
+      await page.route(/^https?:\/\//, route =>
+        ['GET', 'HEAD', 'OPTIONS'].includes(route.request().method()) ? route.fallback() : route.abort('blockedbyclient'));
+      await page.routeWebSocket('**/*', socket => socket.close());
+      await this.go(page, this.ui.composer);
+      await this.importCsdnDraft(page, prepared, await this.controls(page));
+      return true;
+    });
+  }
+
   async read(entry) {
     const address = editorAddress(this.config.platform, entry.editorUrl);
     if (!address) fail('EDITOR_BINDING_REQUIRED', 'The native draft/edit address must be recorded first.');
@@ -246,6 +303,28 @@ export class CreatorPublisher {
 
   async write(prepared, entry, { publish, current, onAllocated }) {
     return this.withPage(async page => {
+      const csdn = this.config.platform === 'csdn';
+      const newCsdnDraft = csdn && !entry?.id;
+      let allowCsdnSave = false;
+      let sentCsdnSave = false;
+      let rejectedCsdnSave = false;
+      const guardCsdnSave = route => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        // The editor can autosave. Let one native creation through only after
+        // the imported body and the intended title have both been confirmed.
+        if (!allowCsdnSave || sentCsdnSave) return route.abort('blockedbyclient');
+        let body;
+        try { body = route.request().postDataJSON(); } catch { /* Treat an unreadable body as a mismatch. */ }
+        if (body?.id || body?.pubStatus !== 'draft' || body.status !== 2 || body.title !== prepared.title
+            || canonicalMarkdown(body.markdowncontent) !== canonicalMarkdown(prepared.markdown)) {
+          rejectedCsdnSave = true;
+          return route.abort('blockedbyclient');
+        }
+        sentCsdnSave = true;
+        return route.fallback();
+      };
+      if (newCsdnDraft) await page.route(csdnSaveUrl, guardCsdnSave);
+
       const address = entry?.editorUrl ?? this.ui.composer;
       await this.go(page, address);
       if (entry?.editorUrl && editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
@@ -256,48 +335,24 @@ export class CreatorPublisher {
       }
       const origin = new URL(page.url()).origin;
       if (origin !== new URL(this.ui.composer).origin) fail('EDITOR_ORIGIN_UNCONFIRMED', 'The native editor switched origins.');
-      if (!entry?.id) {
-        const csdn = this.config.platform === 'csdn';
-        const existingDraft = csdn && editorAddress('csdn', page.url());
-        let titleIsNew = !storedTitle.trim();
-        if (csdn && storedTitle.trim() === '【无标题】') {
-          const initial = canonicalMarkdown(await this.value(editor));
-          // CSDN initializes new Markdown documents with an untitled tutorial.
-          titleIsNew = !initial || (initial.includes('# 欢迎使用Markdown编辑器') && initial.includes('这是你第一次使用'));
-        }
-        if (existingDraft || !titleIsNew) fail('NEW_DRAFT_UNCONFIRMED', 'The editor did not open a blank or provider-initialized draft.');
-      }
-      await page.bringToFront();
-      await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
-      const csdn = this.config.platform === 'csdn';
-      if (csdn && !entry?.id) {
-        // Use the site's Markdown import control for new drafts rather than
-        // running the editor's rich clipboard transformation.
-        const file = page.locator('input#import-markdown-file-input[type="file"][accept=".md"]');
-        if (await file.count() !== 1) fail('EDITOR_UNCONFIRMED', 'CSDN did not expose the native Markdown import.');
-        await file.setInputFiles({ name: prepared.slug + '.md', mimeType: 'text/markdown', buffer: Buffer.from(prepared.markdown, 'utf8') });
-        await page.waitForFunction(() => document.querySelector('#import-markdown-file-input')?.value === '', null, { timeout: 12000 })
-          .catch(() => fail('EDITOR_IMPORT_UNCONFIRMED', 'The CSDN Markdown import did not finish.'));
-        ({ title, editor } = await this.controls(page));
-      }
-      await title.fill(prepared.title);
-      await editor.click({ timeout: 7000 });
-      if (!csdn || entry?.id) {
+      if (newCsdnDraft) {
+        await this.importCsdnDraft(page, prepared, { title, editor });
+        ({ title } = await this.controls(page));
+        await title.fill(prepared.title);
+        await title.press('Enter');
+        await page.waitForFunction(expected =>
+          document.querySelector('.article-bar__title-display')?.textContent.trim() === expected,
+        prepared.title, { timeout: 8000 }).catch(() => fail('EDITOR_TITLE_MISMATCH', 'CSDN did not commit the intended title.'));
+      } else {
+        if (!entry?.id && storedTitle.trim()) fail('NEW_DRAFT_UNCONFIRMED', 'The editor did not open a blank draft.');
+        await page.bringToFront();
+        await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+        await title.fill(prepared.title);
+        await editor.click({ timeout: 7000 });
         await page.evaluate(body => navigator.clipboard.writeText(body), prepared.markdown);
         await page.keyboard.press('Control+a');
         await page.keyboard.press('Control+v');
-      }
-      if (await title.inputValue() !== prepared.title) fail('EDITOR_TITLE_MISMATCH', 'The native editor changed the intended title.');
-      if (csdn && !entry?.id && !publish) {
-        // The importer can change the editor's preview and selection. Confirm
-        // its source and images here, then check the full Markdown from the
-        // server after the private draft is saved.
-        const anchors = [prepared.sourceUrl, ...(prepared.assets ?? []).map(asset => asset.url)].filter(Boolean);
-        const displayed = await editor.textContent();
-        if (anchors.length && !anchors.every(url => displayed.includes(url))) {
-          fail('EDITOR_IMPORT_UNCONFIRMED', 'CSDN did not display the imported source and image references.');
-        }
-      } else {
+        if (await title.inputValue() !== prepared.title) fail('EDITOR_TITLE_MISMATCH', 'The native editor changed the intended title.');
         let markdown;
         if (csdn) {
           await page.evaluate(() => navigator.clipboard.writeText('__article_sync_copy_probe__'));
@@ -312,10 +367,27 @@ export class CreatorPublisher {
         }
       }
 
-      if (this.config.platform === 'csdn' && (!entry?.id || !publish)) {
+      let createdEditor;
+      if (csdn && (newCsdnDraft || !publish)) {
         const save = page.locator('button[data-title="保存草稿"]').filter({ visible: true });
         if (await save.count() !== 1 || !await save.isEnabled()) fail('DRAFT_CONTROL_UNCONFIRMED', 'CSDN does not show an enabled native save button.');
+        const receipt = newCsdnDraft ? page.waitForResponse(response =>
+          response.request().method() === 'POST' && response.url() === csdnSaveUrl,
+        { timeout: 20000 }).catch(() => null) : null;
+        allowCsdnSave = true;
         await save.click({ timeout: 8000 });
+        if (receipt) {
+          const response = await receipt;
+          const result = response?.ok() ? await response.json().catch(() => null) : null;
+          const id = result?.data?.id;
+          if (result?.code !== 200 || (typeof id === 'number' && !Number.isSafeInteger(id)) || !/^[1-9]\d{0,30}$/.test(String(id))) {
+            if (rejectedCsdnSave && !sentCsdnSave) fail('DRAFT_PAYLOAD_MISMATCH', 'The CSDN draft submission differed from the verified document.');
+            fail('DRAFT_SAVE_UNKNOWN', 'CSDN did not return an exact new draft ID.');
+          }
+          createdEditor = this.ui.composer + '?articleId=' + id;
+          await onAllocated?.({ id: String(id), editorUrl: createdEditor });
+          if (!publish) return { id: String(id), editorUrl: createdEditor };
+        }
       }
       if (this.config.platform === 'juejin') {
         await page.getByText('保存成功', { exact: false }).first().waitFor({ state: 'visible', timeout: 20000 })
@@ -328,9 +400,11 @@ export class CreatorPublisher {
         edited = editorAddress(this.config.platform, page.url());
       }
       if (!edited) fail('DRAFT_SAVE_UNKNOWN', 'The saved editor did not expose its exact draft address.');
+      if (createdEditor && edited !== createdEditor) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor URL did not match the CSDN draft receipt.');
       const id = this.editorId(edited);
       if (entry?.id && id !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The editor changed the article ID.');
-      await onAllocated?.({ id, editorUrl: edited });
+      if (createdEditor) await page.unroute(csdnSaveUrl, guardCsdnSave);
+      else await onAllocated?.({ id, editorUrl: edited });
       if (!publish) return { id, editorUrl: edited };
 
       const trigger = page.getByRole('button', { name: this.ui.action }).filter({ visible: true });

@@ -29,7 +29,8 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         }
         const candidates = (await getOwned()).filter(item => item.title === prepared.title || item.canonical === prepared.sourceUrl);
         if (!candidates.length) {
-          report.push({ slug, status: 'allocation_not_found' });
+          const importVerified = await publisher.probeCsdnImport?.(prepared);
+          report.push({ slug, status: 'allocation_not_found', ...(importVerified && { importVerified }) });
           continue;
         }
         if (candidates.length !== 1 || !candidates[0].draft || !candidates[0].editorUrl) {
