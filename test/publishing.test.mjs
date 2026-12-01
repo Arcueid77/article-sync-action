@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { load } from 'cheerio';
 import { actionInputs } from '../src/action.mjs';
 import { CnblogsPublisher, DevPublisher } from '../src/publishing-api.mjs';
-import { emptyPilotRegistry, pilotConfig, preparePilotArticle, validatePilotRegistry } from '../src/publishing-source.mjs';
+import { emptyPilotRegistry, payloadHash, pilotConfig, preparePilotArticle, validatePilotRegistry } from '../src/publishing-source.mjs';
 import { synchronizePilot } from '../src/publishing-sync.mjs';
 import { GitHubRegistry } from '../src/registry.mjs';
 
@@ -195,4 +195,43 @@ test('CSDN verify can identify an exact stored draft after an unconfirmed create
   await synchronizePilot({ config, articles, slugs: ['first'], registry, store, publisher, mode: 'verify', report, sourceCommit: 'e'.repeat(40) });
   assert.deepEqual(report, [{ slug: 'first', status: 'draft_current', id: '42', editorUrl, matchesSource: true }]);
   assert.equal(registry.articles.first.stage, 'allocating');
+});
+
+test('CSDN applies the checked draft even after an adjacent post acquires a CSDN link', async () => {
+  const config = setup('csdn');
+  const articles = plans();
+  const registry = emptyPilotRegistry(config);
+  const saved = preparePilotArticle(articles.get('first'), config, articles, registry);
+  const editorUrl = 'https://editor.csdn.net/md/?articleId=42';
+  const publicUrl = 'https://blog.csdn.net/author/article/details/42';
+  registry.articles.first = {
+    id: '42', stage: 'draft', sourceUrl: saved.sourceUrl, editorUrl,
+    sourceHash: saved.sourceHash, payloadHash: payloadHash(saved),
+  };
+  registry.articles.second = {
+    id: '43', stage: 'published', sourceUrl: 'https://blog.example/blog/second',
+    publicUrl: 'https://blog.csdn.net/author/article/details/43',
+  };
+  assert.notEqual(preparePilotArticle(articles.get('first'), config, articles, registry).markdown, saved.markdown);
+  const report = [];
+  const publisher = {
+    async assertAuthor() {},
+    async read() { return { id: '42', title: saved.title, markdown: saved.markdown, editorUrl }; },
+    async write(article, entry, { publish, onAllocated }) {
+      assert.equal(article.markdown, saved.markdown);
+      assert.equal(entry.id, '42');
+      assert.equal(publish, true);
+      assert.equal(onAllocated, undefined);
+      return { id: '42', editorUrl, publicUrl };
+    },
+  };
+  await synchronizePilot({
+    config, articles, slugs: ['first'], registry, publisher, mode: 'apply', report, sourceCommit: 'e'.repeat(40),
+    store: { async save(state) { validatePilotRegistry(state, config); } },
+    async confirmPublic(url, article) {
+      assert.equal(url, publicUrl);
+      return article.markdown === saved.markdown;
+    },
+  });
+  assert.deepEqual(report, [{ slug: 'first', id: '42', status: 'published', publicUrl }]);
 });

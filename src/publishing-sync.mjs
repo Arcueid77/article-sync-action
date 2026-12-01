@@ -22,7 +22,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         ...(binding.publicUrl && { publicUrl: binding.publicUrl }),
         ...(binding.editorUrl && { editorUrl: editorAddress(config.platform, binding.editorUrl) }),
       };
-      const prepared = preparePilotArticle(articles.get(slug), config, articles, registry);
+      let prepared = preparePilotArticle(articles.get(slug), config, articles, registry);
       if (row?.stage === 'allocating') {
         if (mode !== 'verify' || config.platform !== 'csdn' || row.sourceHash !== prepared.sourceHash) {
           fail('CREATE_OUTCOME_UNKNOWN', 'The previous create needs a confirmed ID before retrying.');
@@ -56,6 +56,13 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
       let current;
       if (row) current = await publisher.read(row);
       if (current && current.id !== row.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The remote record does not match the stored ID.');
+      if (mode === 'apply' && config.platform === 'csdn' && row?.stage === 'draft' &&
+          row.sourceHash === prepared.sourceHash && current?.title === prepared.title) {
+        // A newly published neighbor may change generated links. Publish the
+        // saved draft as approved when its source and saved payload still match.
+        const saved = { ...prepared, markdown: current.markdown };
+        if (row.payloadHash === payloadHash(saved)) prepared = saved;
+      }
       if (mode === 'verify' && !pending(row)) {
         const publicUrl = row.publicUrl ?? current.publicUrl;
         const producerOk = samePilotBody(prepared, current);

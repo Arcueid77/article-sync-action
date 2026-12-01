@@ -329,7 +329,7 @@ export class CreatorPublisher {
     // pageerror event. Record only modal lifecycle and sanitized error types.
     const editorTrace = await page.evaluateHandle(() => {
       const root = document.querySelector('.app')?.__vue__?.$root;
-      const trace = { vueRoot: Boolean(root), modalTransitions: [], vueErrors: [], formMounted: false, notice: false };
+      const trace = { vueRoot: Boolean(root), modalTransitions: [], vueErrors: [], accountCallbacks: [], formMounted: false, notice: false };
       const store = root?.$store;
       store?.subscribe?.(({ type }, state) => {
         if (trace.modalTransitions.length >= 12 || !['modal/setStack', 'modal/setHidden'].includes(type)) return;
@@ -353,6 +353,31 @@ export class CreatorPublisher {
             });
           }
           return original?.call(this, error, component, phase);
+        };
+      }
+      const loginBox = window.csdn?.loginBox;
+      const nativeKey = loginBox?.key;
+      if (typeof nativeKey === 'function') {
+        loginBox.key = function (options, ...args) {
+          if (options?.biz !== 'blog' || options?.subBiz !== 'article' || trace.accountCallbacks.length >= 6) {
+            return nativeKey.call(this, options, ...args);
+          }
+          const call = { alreadyOpen: Boolean(this.self2), riskCheck: Boolean(options.riskCheck), callback: null };
+          trace.accountCallbacks.push(call);
+          const observed = { ...options };
+          for (const name of ['cb', 'error']) {
+            if (typeof options[name] !== 'function') continue;
+            observed[name] = function (...parameters) {
+              call.callback = name;
+              try {
+                return options[name].apply(this, parameters);
+              } catch (error) {
+                call.callbackError = /^(TypeError|ReferenceError|SyntaxError|Error)$/.test(error?.name ?? '') ? error.name : 'other';
+                throw error;
+              }
+            };
+          }
+          return nativeKey.call(this, observed, ...args);
         };
       }
       const observer = new MutationObserver(() => {
@@ -387,6 +412,26 @@ export class CreatorPublisher {
         accountChecks.risk = { http: response.status(), code: /^\d{3,5}$/.test(result?.code ?? '') ? Number(result.code) : null };
       }
     });
+    let sent;
+    let rejected = false;
+    let submitAuthorized = false;
+    await page.route(isCsdnDraftSave, route => {
+      const request = route.request();
+      if (request.method() !== 'POST') return route.fallback();
+      if (!submitAuthorized) return route.abort('blockedbyclient');
+      let body;
+      try { body = request.postDataJSON(); } catch { /* An unreadable request is unsafe to submit. */ }
+      if (body?.pubStatus === 'draft') return route.abort('blockedbyclient');
+      if (sent || String(body?.id) !== entry.id || body.title !== prepared.title || body.pubStatus !== 'publish' ||
+          body.status !== 0 || body.readType !== 'public' || Number(body.sync_git_code ?? 0) !== 0 ||
+          typeof body.markdowncontent !== 'string' || !body.markdowncontent.trim() ||
+          /\[外链图片转存(?:中|失败)|img-home\.csdnimg\.cn\/images\/20230724024159\.png\?origin_url=/.test(body.markdowncontent)) {
+        rejected = true;
+        return route.abort('blockedbyclient');
+      }
+      sent = request;
+      return route.fallback();
+    });
     let phase = 'title';
     try {
       await page.waitForFunction(({ selector, expected }) => document.querySelector(selector)?.value === expected,
@@ -394,7 +439,19 @@ export class CreatorPublisher {
       phase = 'toolbar';
       await trigger.click({ timeout: 15000 });
       phase = 'dialog';
-      await dialog.waitFor({ state: 'visible', timeout: 35000 });
+      try {
+        await dialog.waitFor({ state: 'visible', timeout: 18000 });
+      } catch (error) {
+        const editor = await editorTrace.jsonValue();
+        const securityGate = page.locator('iframe[src*="passport.csdn.net"], .passport-login-container2, .login-mark').filter({ visible: true });
+        if (editor.notice || editor.formMounted || accountChecks.status?.active !== true ||
+            await securityGate.count() || await page.evaluate(() => Boolean(window.csdn?.loginBox?.self2))) throw error;
+        // The toolbar opens a form. Use its supported keyboard activation if
+        // the signed-in click completed without opening one.
+        phase = 'keyboard-dialog';
+        await trigger.press('Enter', { timeout: 8000 });
+        await dialog.waitFor({ state: 'visible', timeout: 20000 });
+      }
     } catch {
       const controls = await page.evaluate(() => {
         const visible = element => element.getClientRects().length > 0;
@@ -461,27 +518,10 @@ export class CreatorPublisher {
       fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not offer one enabled publish button.');
     }
 
-    let sent;
-    let rejected = false;
-    await page.route(isCsdnDraftSave, route => {
-      const request = route.request();
-      if (request.method() !== 'POST') return route.fallback();
-      let body;
-      try { body = request.postDataJSON(); } catch { /* An unreadable request is unsafe to submit. */ }
-      if (body?.pubStatus === 'draft') return route.abort('blockedbyclient');
-      if (sent || String(body?.id) !== entry.id || body.title !== prepared.title || body.pubStatus !== 'publish' ||
-          body.status !== 0 || body.readType !== 'public' || Number(body.sync_git_code ?? 0) !== 0 ||
-          typeof body.markdowncontent !== 'string' || !body.markdowncontent.trim() ||
-          /\[外链图片转存(?:中|失败)|img-home\.csdnimg\.cn\/images\/20230724024159\.png\?origin_url=/.test(body.markdowncontent)) {
-        rejected = true;
-        return route.abort('blockedbyclient');
-      }
-      sent = request;
-      return route.fallback();
-    });
     const receipt = page.waitForResponse(response =>
       response.request() === sent && isCsdnDraftSave(new URL(response.url())), { timeout: 60000 })
       .catch(() => null);
+    submitAuthorized = true;
     await submit.click({ timeout: 8000 }).catch(() => {});
     const response = await receipt;
     const result = response ? await response.json().catch(() => null) : null;
