@@ -30,6 +30,11 @@ test('all four destinations use the same planning entry point and preserve sourc
     assert.match(rendered.markdown, /https:\/\/blog\.example\/blog\/first/);
     assert.match(rendered.markdown, /https:\/\/blog\.example\/blog\/second/);
     assert.match(rendered.markdown, /let a = 1;/);
+    if (id === 'csdn') {
+      assert.match(rendered.markdown, /!\[截图\]\[article-image-1\]/);
+      assert.match(rendered.markdown, /\[article-image-1\]: <https:\/\/blog\.example\/img\/demo\.png>/);
+      assert.equal(load(rendered.html)('img').attr('alt'), '截图');
+    }
   }
 });
 

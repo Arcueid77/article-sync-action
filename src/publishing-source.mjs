@@ -8,13 +8,38 @@ import { publicSourceUrl, sourceSettings } from './source.mjs';
 
 export const pilotPlatforms = new Set(['cnblogs', 'devto', 'csdn', 'juejin']);
 const markdown = new MarkdownIt({ html: true, linkify: false, typographer: false });
-const converter = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-', emDelimiter: '*' });
-converter.use(gfm);
-converter.keep(['sup', 'sub']);
-converter.addRule('image-caption', {
-  filter: 'figcaption',
-  replacement: content => '\n\n*' + content.trim() + '*\n\n',
-});
+function createConverter() {
+  const converter = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-', emDelimiter: '*' });
+  converter.use(gfm);
+  converter.keep(['sup', 'sub']);
+  converter.addRule('image-caption', {
+    filter: 'figcaption',
+    replacement: content => '\n\n*' + content.trim() + '*\n\n',
+  });
+  return converter;
+}
+const converter = createConverter();
+
+function csdnMarkdown(html) {
+  const converter = createConverter();
+  const references = [];
+  // CSDN's editor replaces inline external images during import. Reference
+  // definitions retain the deployed image URLs and render as the same images.
+  converter.addRule('reference-image', {
+    filter: 'img',
+    replacement: (_, image) => {
+      const url = image.getAttribute('src');
+      if (!url) return '';
+      const label = 'article-image-' + (references.length + 1);
+      const alt = converter.escape((image.getAttribute('alt') ?? '').replace(/\s*\n\s*/g, ' '));
+      const title = (image.getAttribute('title') ?? '').replace(/\s*\n\s*/g, ' ').replace(/[\\"]/g, '\\$&');
+      references.push('[' + label + ']: <' + url + '>' + (title ? ' "' + title + '"' : ''));
+      return '![' + alt + '][' + label + ']';
+    },
+  });
+  const body = converter.turndown(html);
+  return references.length ? body + '\n\n' + references.join('\n') : body;
+}
 
 const slugPattern = /^[a-z0-9][a-z0-9-]*$/;
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -143,7 +168,7 @@ export function preparePilotArticle(article, config, articles, registry) {
   const $ = load(prepared.html, null, false);
   const assets = prepared.assets.map(asset => ({ ...asset, url: assetAddress(asset.source, config, article) }));
   for (const asset of assets) $('img[src="https://asset.invalid/' + asset.key + '"]').attr('src', asset.url);
-  const body = canonicalMarkdown(converter.turndown($.html()));
+  const body = canonicalMarkdown(config.platform === 'csdn' ? csdnMarkdown($.html()) : converter.turndown($.html()));
   const html = markdown.render(body);
   const parity = describeHtml(html);
   const source = describeHtml($.html());

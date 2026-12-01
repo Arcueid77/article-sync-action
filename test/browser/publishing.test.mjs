@@ -76,7 +76,7 @@ for (const platform of ['csdn', 'juejin']) {
         '<script>const title=document.querySelector("input"), editor=document.querySelector("pre"), status=document.getElementById("status"), dialog=document.getElementById("dialog");' +
         'title.value=' + JSON.stringify(state.title) + '; editor.innerText=' + JSON.stringify(state.markdown) + ';' +
         (isCsdn ? 'const display=document.querySelector(".article-bar__title-display");display.onclick=()=>{display.hidden=true;title.hidden=false;title.focus()};title.onblur=()=>{display.textContent=title.value;title.hidden=true;display.hidden=false};title.onkeydown=e=>{if(e.key==="Enter")title.blur()};' : '') +
-        (isCsdn ? 'let imported;const file=document.getElementById("import-markdown-file-input");file.onchange=async()=>{const selected=file.files[0];imported=await selected.text();editor.innerText=imported.split("\\n")[0];title.value=selected.name.slice(0,-3);file.value="";saveDraft().catch(()=>{});};if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id="+new URLSearchParams(location.search).get("articleId"));' : '') +
+        (isCsdn ? 'let imported;const file=document.getElementById("import-markdown-file-input");file.onchange=async()=>{const selected=file.files[0];imported=(await selected.text()).replace(/!\\[.*?\\]\\(.+?\\)/g,"[外链图片转存中...(fixture)]");editor.innerText=imported.split("\\n")[0];title.value=selected.name.slice(0,-3);file.value="";saveDraft().catch(()=>{});};if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id="+new URLSearchParams(location.search).get("articleId"));' : '') +
         (isCsdn ? 'document.querySelector(".navigation_bar_more_actions_trigger").onclick=()=>document.querySelector(".more-actions-popup").hidden=false;document.getElementById("export-menu").onclick=()=>document.querySelector(".side-bar__panel--menu").hidden=false;document.getElementById("export-markdown").onclick=e=>{e.preventDefault();const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([imported],{type:"text/plain"}));link.download=title.value+".md";link.click()};' : '') +
         (isCsdn ? 'function saveDraft(){return fetch(' + JSON.stringify(csdnSaveUrl) + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:title.value,markdowncontent:imported,pubStatus:"draft",status:2})});}' : '') +
         'function data(){return {title:title.value, markdown:editor.innerText}}' +
@@ -92,12 +92,15 @@ for (const platform of ['csdn', 'juejin']) {
     assert.deepEqual(await publisher.inventory(), []);
     const draftSource = 'https://blog.example/blog/fixture';
     const draftAsset = 'https://blog.example/img/demo.png';
+    const inlineImage = '![截图](' + draftAsset + ')';
+    const imageMarkdown = isCsdn ? '![截图][draft-image]\n\n[draft-image]: <' + draftAsset + '>' : inlineImage;
     const article = {
       slug: 'fixture', title: 'Fixture 原稿',
-      markdown: '## 正文\n\n内容\n\n[原文](' + draftSource + ')\n\n![截图](' + draftAsset + ')',
+      markdown: '## 正文\n\n内容\n\n[原文](' + draftSource + ')\n\n' + imageMarkdown,
       sourceUrl: draftSource, assets: [{ url: draftAsset }],
     };
     if (isCsdn) {
+      await assert.rejects(publisher.probeCsdnImport({ ...article, markdown: inlineImage }), { code: 'EDITOR_FORMAT_MISMATCH' });
       assert.equal(await publisher.probeCsdnImport(article), true);
       assert.equal(drafts, 0);
     }

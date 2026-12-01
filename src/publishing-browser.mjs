@@ -255,7 +255,19 @@ export class CreatorPublisher {
     if (download.suggestedFilename() !== filename) fail('EDITOR_EXPORT_ID_MISMATCH', 'CSDN exported a different document.');
     const exported = await withTimeout(download.path(), 8000, 'EDITOR_EXPORT_UNCONFIRMED', 'csdn.download.path');
     if ((await stat(exported)).size > 5_242_880) fail('EDITOR_EXPORT_UNCONFIRMED', 'The Markdown export exceeded the editor file limit.');
-    if (canonicalMarkdown(await readFile(exported, 'utf8')) !== canonicalMarkdown(prepared.markdown)) {
+    const actual = canonicalMarkdown(await readFile(exported, 'utf8'));
+    const expected = canonicalMarkdown(prepared.markdown);
+    if (actual !== expected) {
+      let matchingPrefix = 0;
+      while (matchingPrefix < Math.min(actual.length, expected.length) && actual[matchingPrefix] === expected[matchingPrefix]) {
+        matchingPrefix++;
+      }
+      console.log(JSON.stringify({
+        event: 'csdn_markdown_export_mismatch', expectedLength: expected.length, actualLength: actual.length, matchingPrefix,
+        transferPlaceholder: /\[外链图片转存(?:中|失败)/.test(actual),
+        sourceLinkPresent: actual.includes(prepared.sourceUrl),
+        imageLinksPresent: (prepared.assets ?? []).filter(asset => actual.includes(asset.url)).length,
+      }));
       fail('EDITOR_FORMAT_MISMATCH', 'The Markdown exported by CSDN differs from the source.');
     }
   }
