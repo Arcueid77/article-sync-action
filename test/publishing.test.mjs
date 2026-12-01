@@ -151,3 +151,23 @@ test('new registries reuse the existing state branch and do not create a branch'
   await assert.rejects(store.save(state), { code: 'REGISTRY_REQUIRED' });
   assert(!calls.some(([method]) => method === 'POST'));
 });
+
+test('a new draft editor that never becomes ready releases only the unused reservation', async () => {
+  const config = setup('csdn');
+  const articles = plans();
+  const registry = emptyPilotRegistry(config);
+  const checkpoints = [];
+  const report = [];
+  const publisher = {
+    async assertAuthor() {},
+    async inventory() { return []; },
+    async write() {
+      assert.equal(registry.articles.first.stage, 'allocating');
+      throw Object.assign(new Error('No editor controls'), { code: 'EDITOR_UNCONFIRMED' });
+    },
+  };
+  const store = { async save(state) { validatePilotRegistry(state, config); checkpoints.push(Object.keys(state.articles)); } };
+  await synchronizePilot({ config, articles, slugs: ['first'], registry, store, publisher, mode: 'draft', report, sourceCommit: 'e'.repeat(40) });
+  assert.deepEqual(checkpoints, [['first'], []]);
+  assert.equal(report[0].code, 'EDITOR_UNCONFIRMED');
+});

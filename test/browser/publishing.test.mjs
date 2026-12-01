@@ -49,11 +49,14 @@ for (const platform of ['csdn', 'juejin']) {
       const hostDraftPath = new URL(draftUrl).pathname + new URL(draftUrl).search;
       const state = url.href === draftUrl ? saved : { title: '', markdown: '' };
       return route.fulfill({ contentType: 'text/html; charset=UTF-8', body:
-        '<!doctype html><meta charset="utf-8"><style>pre{min-height:100px}</style><input class="' + titleClass + '"><pre class="' + editorClass + '" contenteditable="true"></pre>' +
+        '<!doctype html><meta charset="utf-8"><style>pre{min-height:100px}</style>' +
+        (isCsdn ? '<div class="article-bar__title-display">输入标题</div>' : '') +
+        '<input class="' + titleClass + '"' + (isCsdn ? ' hidden' : '') + '><pre class="' + editorClass + '" contenteditable="true"></pre>' +
         '<button id="save" data-title="保存草稿">保存草稿</button><button id="open">' + (isCsdn ? '发布文章' : '更新') + '</button>' +
         '<section id="dialog" role="dialog" hidden><button id="submit">' + (isCsdn ? '确认发布' : '更新') + '</button></section><p id="status"></p>' +
         '<script>const title=document.querySelector("input"), editor=document.querySelector("pre"), status=document.getElementById("status"), dialog=document.getElementById("dialog");' +
         'title.value=' + JSON.stringify(state.title) + '; editor.innerText=' + JSON.stringify(state.markdown) + ';' +
+        (isCsdn ? 'const display=document.querySelector(".article-bar__title-display");display.onclick=()=>{display.hidden=true;title.hidden=false;title.focus()};title.onblur=()=>{title.hidden=true;display.hidden=false};' : '') +
         'function data(){return {title:title.value, markdown:editor.innerText}}' +
         'async function persist(){await fetch("/fixture/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())}); history.replaceState({}, "", ' + JSON.stringify(hostDraftPath) + ');status.innerText="保存成功";}' +
         'document.getElementById("save").onclick=persist;' + (isCsdn ? '' : 'editor.addEventListener("input",persist);') +

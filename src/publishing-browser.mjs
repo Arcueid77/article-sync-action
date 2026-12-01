@@ -191,11 +191,22 @@ export class CreatorPublisher {
   publicId(address) { return new URL(address).pathname.replace(/\/$/, '').split('/').at(-1); }
 
   async controls(page) {
-    const title = page.locator(this.ui.title).filter({ visible: true });
+    const title = page.locator(this.ui.title);
     const editor = page.locator(this.ui.editor).filter({ visible: true });
-    await Promise.all([title.first().waitFor({ state: 'visible', timeout: 12000 }), editor.first().waitFor({ state: 'visible', timeout: 12000 })])
-      .catch(() => fail('EDITOR_UNCONFIRMED', 'The native Markdown editor did not load.'));
+    try {
+      await editor.first().waitFor({ state: 'visible', timeout: 12000 });
+      if (this.config.platform === 'csdn' && !await title.first().isVisible()) {
+        const display = page.locator('.article-bar__title-display').filter({ visible: true });
+        await display.waitFor({ state: 'visible', timeout: 8000 });
+        if (await display.count() !== 1) fail('EDITOR_UNCONFIRMED', 'The CSDN title display is ambiguous.');
+        await display.click({ timeout: 6000 });
+      }
+      await title.first().waitFor({ state: 'visible', timeout: 10000 });
+    } catch {
+      fail('EDITOR_UNCONFIRMED', 'The native Markdown editor did not load.');
+    }
     if (await title.count() !== 1 || await editor.count() !== 1) fail('EDITOR_UNCONFIRMED', 'The native editor has ambiguous controls.');
+    // The title control remains in the DOM when it collapses after blur.
     return { title, editor };
   }
 
