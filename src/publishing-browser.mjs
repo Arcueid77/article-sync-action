@@ -320,11 +320,18 @@ export class CreatorPublisher {
   }
 
   async publishCsdn(page, prepared, entry) {
+    await page.bringToFront();
     const toolbar = page.locator('button.btn-publish').filter({ visible: true });
     const trigger = await toolbar.count() === 1
       ? toolbar : page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
     const dialog = page.locator('[role="dialog"]:has(.publish-article-modal__body), [role="dialog"][aria-label="Insert publishArticle"]').filter({ visible: true });
     const accountChecks = {};
+    const scriptErrors = new Set();
+    page.on('pageerror', error => {
+      const property = error.message.match(/Cannot read properties of (?:undefined|null) \(reading '([a-z0-9_$]{1,30})'\)/i)?.[1];
+      const kind = ['TypeError', 'ReferenceError', 'SyntaxError', 'Error'].includes(error.name) ? error.name : 'other';
+      scriptErrors.add(property ? kind + '.' + property : kind);
+    });
     page.on('response', async response => {
       const url = new URL(response.url());
       if (url.origin !== 'https://passport.csdn.net' || response.request().method() !== 'POST') return;
@@ -359,11 +366,11 @@ export class CreatorPublisher {
         return {
           toolbar: has('button.btn-publish'), formBody: has('.publish-article-modal__body'),
           dialogs: [...document.querySelectorAll('[role="dialog"]')].filter(visible).length,
-          login, titleNotice: /标题长度/.test(notices),
+          login, loginCheckPending: Boolean(window.csdn?.loginBox?.self2), titleNotice: /标题长度/.test(notices),
           securityNotice: /安全口令|密钥|安全验证|验证码|实名认证/.test(notices),
         };
       }).catch(() => null);
-      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls, accountChecks }));
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls, accountChecks, scriptErrors: [...scriptErrors] }));
       if (controls?.login || controls?.securityNotice) fail('USER_ACTION_REQUIRED', 'CSDN requires an account or security check before publication.');
       fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not show its publication form.');
     }

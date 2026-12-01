@@ -117,7 +117,10 @@ try {
       ? new GitHubRegistry(config, { ...validation, repository: process.env.GITHUB_REPOSITORY, token, existingBranchOnly: true })
       : new FileRegistry(values.registry, config, validation);
     const registry = await store.load();
-    if (social) session = await launchSession(values['state-file'], { platform, serialized: credential, serviceWorkers: 'block', readOnly: values.mode === 'verify' });
+    if (social) session = await launchSession(values['state-file'], {
+      platform, serialized: credential, serviceWorkers: 'block', readOnly: values.mode === 'verify',
+      headed: platform === 'csdn' && values.mode === 'apply' && Boolean(process.env.DISPLAY),
+    });
     const publisher = platform === 'cnblogs' ? new CnblogsPublisher(config, credential)
       : platform === 'devto' ? new DevPublisher(config, credential) : new CreatorPublisher(config, session.context);
     await synchronizePilot({ config, articles, slugs, registry, store, publisher, sourceCommit, mode: values.mode, report: report.articles,

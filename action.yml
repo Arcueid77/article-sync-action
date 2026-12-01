@@ -86,7 +86,12 @@ runs:
         PILOT_LOGIN: ${{ inputs.pilot-login }}
         PILOT_CREDENTIAL: ${{ inputs.mode != 'plan' && inputs.pilot-credential || '' }}
         GITHUB_TOKEN: ${{ inputs.mode != 'plan' && inputs.github-token || '' }}
-      run: node "$ARTICLE_SYNC_ACTION_PATH/src/action.mjs"
+      run: |
+        if [ "$SYNC_PLATFORM" = csdn ] && [ "$SYNC_MODE" = apply ] && command -v xvfb-run >/dev/null 2>&1; then
+          xvfb-run -a node "$ARTICLE_SYNC_ACTION_PATH/src/action.mjs"
+        else
+          node "$ARTICLE_SYNC_ACTION_PATH/src/action.mjs"
+        fi
     - name: Upload sanitized evidence
       if: always() && inputs.upload-artifacts == 'true' && steps.sync.outputs.output-directory != ''
       uses: actions/upload-artifact@v7.0.2
