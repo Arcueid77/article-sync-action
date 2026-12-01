@@ -324,6 +324,23 @@ export class CreatorPublisher {
     const trigger = await toolbar.count() === 1
       ? toolbar : page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
     const dialog = page.locator('[role="dialog"]:has(.publish-article-modal__body), [role="dialog"][aria-label="Insert publishArticle"]').filter({ visible: true });
+    const accountChecks = {};
+    page.on('response', async response => {
+      const url = new URL(response.url());
+      if (url.origin !== 'https://passport.csdn.net' || response.request().method() !== 'POST') return;
+      if (url.pathname === '/v1/api/check/userstatus') {
+        const result = await response.json().catch(() => null);
+        const detail = result?.detail;
+        accountChecks.status = {
+          http: response.status(), active: typeof result?.status === 'boolean' ? result.status : null,
+          detail: ['deleted', 'activate', 'speechForbidden', 'bindWeiXin', 'bindWeChat', 'bindThird'].includes(detail)
+            ? detail : detail ? 'other' : null,
+        };
+      } else if (url.pathname === '/v1/api/user/risk/check') {
+        const result = await response.json().catch(() => null);
+        accountChecks.risk = { http: response.status(), code: /^\d{3,5}$/.test(result?.code ?? '') ? Number(result.code) : null };
+      }
+    });
     let phase = 'title';
     try {
       await page.waitForFunction(({ selector, expected }) => document.querySelector(selector)?.value === expected,
@@ -336,7 +353,7 @@ export class CreatorPublisher {
       const controls = await page.evaluate(() => {
         const visible = element => element.getClientRects().length > 0;
         const has = selector => [...document.querySelectorAll(selector)].some(visible);
-        const login = has('iframe[src*="passport.csdn.net"], .login-mark');
+        const login = has('iframe[src*="passport.csdn.net"], .passport-login-container2, .login-mark');
         const notices = [...document.querySelectorAll('[role="alert"], .notice__text, .notice, .el-message')].filter(visible)
           .map(element => element.textContent).join(' ');
         return {
@@ -346,7 +363,7 @@ export class CreatorPublisher {
           securityNotice: /安全口令|密钥|安全验证|验证码|实名认证/.test(notices),
         };
       }).catch(() => null);
-      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls }));
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls, accountChecks }));
       if (controls?.login || controls?.securityNotice) fail('USER_ACTION_REQUIRED', 'CSDN requires an account or security check before publication.');
       fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not show its publication form.');
     }
