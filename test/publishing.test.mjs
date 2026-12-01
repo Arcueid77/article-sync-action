@@ -214,14 +214,18 @@ test('CSDN applies the checked draft even after an adjacent post acquires a CSDN
   };
   assert.notEqual(preparePilotArticle(articles.get('first'), config, articles, registry).markdown, saved.markdown);
   const report = [];
+  let published = false;
   const publisher = {
     async assertAuthor() {},
-    async read() { return { id: '42', title: saved.title, markdown: saved.markdown, editorUrl }; },
+    async read() {
+      return { id: '42', title: saved.title, markdown: saved.markdown, editorUrl, published, publicAudience: published };
+    },
     async write(article, entry, { publish, onAllocated }) {
       assert.equal(article.markdown, saved.markdown);
       assert.equal(entry.id, '42');
       assert.equal(publish, true);
       assert.equal(onAllocated, undefined);
+      published = true;
       return { id: '42', editorUrl, publicUrl };
     },
   };
@@ -230,7 +234,8 @@ test('CSDN applies the checked draft even after an adjacent post acquires a CSDN
     store: { async save(state) { validatePilotRegistry(state, config); } },
     async confirmPublic(url, article) {
       assert.equal(url, publicUrl);
-      return article.markdown === saved.markdown;
+      assert.equal(article.markdown, saved.markdown);
+      return false;
     },
   });
   assert.deepEqual(report, [{ slug: 'first', id: '42', status: 'published', publicUrl }]);

@@ -316,7 +316,16 @@ export class CreatorPublisher {
     if (result?.code !== 200 || String(saved?.article_id) !== entry.id || !saved?.title || typeof saved.markdowncontent !== 'string') {
       fail('EDITOR_READ_UNCONFIRMED', 'CSDN did not confirm the stored Markdown under this editor ID.');
     }
-    return { id: entry.id, title: saved.title, markdown: saved.markdowncontent, editorUrl: address, publicUrl: entry.publicUrl };
+    // These status values are the ones displayed by the CSDN creator portal.
+    const status = String(saved.status ?? '');
+    const creatorState = status === '1' ? 'published' : status === '2' ? 'draft'
+      : ['7', '16'].includes(status) ? 'in_review' : ['6', '9', '99'].includes(status) ? 'rejected' : 'unknown';
+    const publicAudience = saved.read_type === 'public';
+    return {
+      id: entry.id, title: saved.title, markdown: saved.markdowncontent, editorUrl: address, publicUrl: entry.publicUrl,
+      creatorState, creatorStatus: /^\d{1,3}$/.test(status) ? status : null,
+      publicAudience, published: creatorState === 'published',
+    };
   }
 
   async publishCsdn(page, prepared, entry) {

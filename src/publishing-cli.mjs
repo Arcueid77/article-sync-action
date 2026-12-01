@@ -32,15 +32,22 @@ const social = platform === 'csdn' || platform === 'juejin';
 
 async function confirmPublic(config, address, expected) {
   if (!publishedAddress(config, address)) return false;
+  const unavailable = (reason, details = {}) => {
+    if (platform === 'csdn') console.log(JSON.stringify({ event: 'csdn_public_readback', reason, ...details }));
+    return false;
+  };
   session ??= { browser: await chromium.launch({ headless: true, timeout: 30000 }) };
   guest ??= await session.browser.newContext({ serviceWorkers: 'block', locale: 'zh-CN' });
   const page = await guest.newPage();
   try {
     const response = await page.goto(address, { waitUntil: 'domcontentloaded', timeout: 26000 }).catch(() => null);
-    if (!response?.ok()) return false;
+    if (!response?.ok()) return unavailable('http', { status: response?.status() ?? null });
     const url = new URL(page.url());
     url.search = ''; url.hash = '';
-    if (publishedAddress(config, url.href) !== publishedAddress(config, address)) return false;
+    const opened = publishedAddress(config, url.href);
+    const requested = publishedAddress(config, address);
+    const sameAddress = platform === 'csdn' ? opened?.toLowerCase() === requested.toLowerCase() : opened === requested;
+    if (!sameAddress) return unavailable('address');
     const selectors = {
       cnblogs: ['#cb_post_title_url', '#cnblogs_post_body'],
       devto: ['.crayons-article__header h1', '#article-body'],
@@ -48,7 +55,7 @@ async function confirmPublic(config, address, expected) {
       juejin: ['h1.article-title', '.article-content.markdown-body, .article-content .markdown-body'],
     };
     const [title, body] = selectors[platform].map(selector => page.locator(selector).first());
-    if (!await title.isVisible() || !await body.isVisible()) return false;
+    if (!await title.isVisible() || !await body.isVisible()) return unavailable('article-controls', { status: response.status() });
     if (platform === 'juejin' && !await page.locator('.author-info-block a, .author-info-box a, .author-info a').evaluateAll((links, user) => links.some(link => new URL(link.href).pathname === '/user/' + user), config.author)) return false;
     await body.locator('img').evaluateAll(images => images.forEach(image => { image.loading = 'eager'; }));
     const imagesOk = await body.locator('img').evaluateAll(images => Promise.all(images.map(img => new Promise(resolve => {
@@ -71,7 +78,11 @@ async function confirmPublic(config, address, expected) {
         if (original?.startsWith('https%3A%2F%2F')) html(image).attr('src', decodeURIComponent(original));
       });
     }
-    return imagesOk && samePilotBody(expected, { title: (await title.innerText()).trim(), html: html.html() });
+    const publicTitle = (await title.innerText()).trim();
+    if (!imagesOk || !samePilotBody(expected, { title: publicTitle, html: html.html() })) {
+      return unavailable('payload', { status: response.status(), titleMatches: publicTitle === expected.title, imagesOk, images: html('img').length });
+    }
+    return true;
   } finally {
     await withTimeout(page.close(), 5000, 'BROWSER_CLOSE_FAILED', 'public.page.close');
   }

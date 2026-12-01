@@ -5,6 +5,20 @@ import { confirmPublicImages, editorAddress, payloadHash, preparePilotArticle, p
 const stop = code => /^REGISTRY_|^AUTH_|^AUTHOR_|^WEBSITE_ACCESS|^INVENTORY_/.test(code ?? '');
 const pending = row => ['submitting', 'review_pending'].includes(row?.stage);
 
+async function verifyPublished(config, address, expected, current, confirmPublic) {
+  if (!address) return false;
+  if (await confirmPublic(address, expected)) return true;
+  if (config.platform !== 'csdn') return false;
+  const bodyMatches = samePilotBody(expected, current);
+  const publicId = publishedAddress(config, address)?.split('/').at(-1);
+  const creatorConfirmed = current.id === publicId && current.published && current.publicAudience && bodyMatches;
+  console.log(JSON.stringify({
+    event: 'csdn_creator_readback', id: current.id, status: current.creatorStatus, state: current.creatorState,
+    publicAudience: current.publicAudience, bodyMatches, creatorConfirmed: Boolean(creatorConfirmed),
+  }));
+  return Boolean(creatorConfirmed);
+}
+
 export async function synchronizePilot({ config, articles, slugs, registry, store, publisher, confirmPublic, sourceCommit, mode, report }) {
   await publisher.assertAuthor();
   let owned;
@@ -66,7 +80,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
       if (mode === 'verify' && !pending(row)) {
         const publicUrl = row.publicUrl ?? current.publicUrl;
         const producerOk = samePilotBody(prepared, current);
-        const publiclyCurrent = publicUrl && await confirmPublic(publicUrl, prepared);
+        const publiclyCurrent = await verifyPublished(config, publicUrl, prepared, current, confirmPublic);
         const status = publiclyCurrent ? 'already_current' : producerOk && !publicUrl ? 'draft_current' : 'different';
         report.push({ slug, id: row.id, status, ...(publiclyCurrent && { publicUrl }) });
         continue;
@@ -80,7 +94,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
           const unique = [...new Set(matches.map(item => item.publicUrl))];
           if (unique.length === 1) candidate = unique[0];
         }
-        const verified = submitted.publish ? candidate && await confirmPublic(candidate, submitted) : samePilotBody(submitted, current);
+        const verified = submitted.publish ? await verifyPublished(config, candidate, submitted, current, confirmPublic) : samePilotBody(submitted, current);
         if (!verified || !submitted.publish && current?.published === true) {
           report.push({ slug, id: row.id, status: 'review_pending' });
           continue;
@@ -105,7 +119,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         report.push({ slug, id: row.id, status: 'already_published', ...(row.publicUrl && { publicUrl: row.publicUrl }) });
         continue;
       }
-      if (publish && row?.publicUrl && await confirmPublic(row.publicUrl, prepared)) {
+      if (publish && row?.publicUrl && await verifyPublished(config, row.publicUrl, prepared, current, confirmPublic)) {
         report.push({ slug, id: row.id, status: 'already_current', publicUrl: row.publicUrl });
         continue;
       }
@@ -171,7 +185,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
 
       const actual = await publisher.read(row);
       const publicUrl = row.publicUrl ?? actual.publicUrl;
-      const verified = publish ? publicUrl && await confirmPublic(publicUrl, prepared) : samePilotBody(prepared, actual) && actual.published !== true;
+      const verified = publish ? await verifyPublished(config, publicUrl, prepared, actual, confirmPublic) : samePilotBody(prepared, actual) && actual.published !== true;
       if (!verified) {
         report.push({ slug, id: row.id, status: 'review_pending' });
         continue;
