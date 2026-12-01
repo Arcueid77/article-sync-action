@@ -78,7 +78,13 @@ for (const platform of ['csdn', 'juejin']) {
     assert.equal(await publisher.assertAuthor(), author);
     assert.equal(await new CreatorPublisher({ ...config, author: undefined }, context).assertAuthor(), author);
     assert.deepEqual(await publisher.inventory(), []);
-    const article = { slug: 'fixture', title: 'Fixture 原稿', markdown: '## 正文\n\n内容' };
+    const draftSource = 'https://blog.example/blog/fixture';
+    const draftAsset = 'https://blog.example/img/demo.png';
+    const article = {
+      slug: 'fixture', title: 'Fixture 原稿',
+      markdown: '## 正文\n\n内容\n\n[原文](' + draftSource + ')\n\n![截图](' + draftAsset + ')',
+      sourceUrl: draftSource, assets: [{ url: draftAsset }],
+    };
     let persisted;
     const receipt = await publisher.write(article, undefined, { publish: false, onAllocated: async value => { persisted = value; } });
     assert.equal(receipt.editorUrl, draftUrl);

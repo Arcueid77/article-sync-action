@@ -288,17 +288,28 @@ export class CreatorPublisher {
         await page.keyboard.press('Control+v');
       }
       if (await title.inputValue() !== prepared.title) fail('EDITOR_TITLE_MISMATCH', 'The native editor changed the intended title.');
-      let markdown;
-      if (csdn) {
-        await page.evaluate(() => navigator.clipboard.writeText('__article_sync_copy_probe__'));
-        await page.keyboard.press('Control+a');
-        await page.keyboard.press('Control+c');
-        markdown = await page.evaluate(() => navigator.clipboard.readText());
-        await page.keyboard.press('ArrowRight');
-        if (markdown === '__article_sync_copy_probe__') fail('EDITOR_COPY_UNCONFIRMED', 'CSDN did not return its native Markdown selection.');
-      } else markdown = await this.value(editor);
-      if (canonicalMarkdown(markdown) !== canonicalMarkdown(prepared.markdown)) {
-        fail('EDITOR_FORMAT_MISMATCH', 'The native editor did not preserve the intended Markdown.');
+      if (csdn && !entry?.id && !publish) {
+        // The importer can change the editor's preview and selection. Confirm
+        // its source and images here, then check the full Markdown from the
+        // server after the private draft is saved.
+        const anchors = [prepared.sourceUrl, ...(prepared.assets ?? []).map(asset => asset.url)].filter(Boolean);
+        const displayed = await editor.textContent();
+        if (anchors.length && !anchors.every(url => displayed.includes(url))) {
+          fail('EDITOR_IMPORT_UNCONFIRMED', 'CSDN did not display the imported source and image references.');
+        }
+      } else {
+        let markdown;
+        if (csdn) {
+          await page.evaluate(() => navigator.clipboard.writeText('__article_sync_copy_probe__'));
+          await page.keyboard.press('Control+a');
+          await page.keyboard.press('Control+c');
+          markdown = await page.evaluate(() => navigator.clipboard.readText());
+          await page.keyboard.press('ArrowRight');
+          if (markdown === '__article_sync_copy_probe__') fail('EDITOR_COPY_UNCONFIRMED', 'CSDN did not return its native Markdown selection.');
+        } else markdown = await this.value(editor);
+        if (canonicalMarkdown(markdown) !== canonicalMarkdown(prepared.markdown)) {
+          fail('EDITOR_FORMAT_MISMATCH', 'The native editor did not preserve the intended Markdown.');
+        }
       }
 
       if (this.config.platform === 'csdn' && (!entry?.id || !publish)) {
