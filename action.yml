@@ -70,7 +70,9 @@ runs:
         ARTICLE_SYNC_ACTION_PATH: ${{ github.action_path }}
         ARTICLE_SYNC_RUN_PLATFORM: ${{ inputs.platform }}
       run: |
-        if [ "$ARTICLE_SYNC_RUN_PLATFORM" = csdn ]; then
+        if [ "$ARTICLE_SYNC_RUN_PLATFORM" = csdn ] && command -v google-chrome >/dev/null 2>&1; then
+          echo "Using the runner's preinstalled Google Chrome for CSDN."
+        elif [ "$ARTICLE_SYNC_RUN_PLATFORM" = csdn ]; then
           timeout --kill-after=10s 180s node "$ARTICLE_SYNC_ACTION_PATH/node_modules/playwright/cli.js" install --with-deps chromium
         else
           node "$ARTICLE_SYNC_ACTION_PATH/node_modules/playwright/cli.js" install --with-deps chromium
@@ -94,6 +96,9 @@ runs:
         PILOT_CREDENTIAL: ${{ inputs.mode != 'plan' && inputs.pilot-credential || '' }}
         GITHUB_TOKEN: ${{ inputs.mode != 'plan' && inputs.github-token || '' }}
       run: |
+        if [ "$SYNC_PLATFORM" = csdn ] && command -v google-chrome >/dev/null 2>&1; then
+          export ARTICLE_SYNC_CSDN_CHROME_CHANNEL=chrome
+        fi
         if [ "$SYNC_PLATFORM" = csdn ] && [ "$SYNC_MODE" = apply ] && command -v xvfb-run >/dev/null 2>&1; then
           xvfb-run -a node "$ARTICLE_SYNC_ACTION_PATH/src/action.mjs"
         else

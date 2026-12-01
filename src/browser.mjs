@@ -50,9 +50,9 @@ export async function readStorageState(file, platform = 'zhihu', serialized) {
 const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
 const readsOnly = route => readMethods.has(route.request().method()) ? route.fallback() : route.abort('blockedbyclient');
 
-export async function launchSession(stateFile, { headed = false, platform = 'zhihu', serialized, readOnly = false, serviceWorkers } = {}) {
+export async function launchSession(stateFile, { headed = false, platform = 'zhihu', serialized, readOnly = false, serviceWorkers, channel } = {}) {
   const storageState = await readStorageState(stateFile, platform, serialized);
-  const browser = await chromium.launch({ headless: !headed, timeout: 30_000 });
+  const browser = await chromium.launch({ headless: !headed, timeout: 30_000, ...(channel && { channel }) });
   try {
     const context = await withTimeout(browser.newContext({
       storageState,

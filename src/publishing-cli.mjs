@@ -137,6 +137,7 @@ try {
     if (social) session = await launchSession(values['state-file'], {
       platform, serialized: credential, serviceWorkers: 'block', readOnly: values.mode === 'verify',
       headed: platform === 'csdn' && values.mode === 'apply' && Boolean(process.env.DISPLAY),
+      channel: platform === 'csdn' && process.env.ARTICLE_SYNC_CSDN_CHROME_CHANNEL === 'chrome' ? 'chrome' : undefined,
     });
     const publisher = platform === 'cnblogs' ? new CnblogsPublisher(config, credential)
       : platform === 'devto' ? new DevPublisher(config, credential) : new CreatorPublisher(config, session.context);
