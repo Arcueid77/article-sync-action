@@ -8,7 +8,7 @@ import { prepareAsset } from './assets.mjs';
 
 export const decimalId = value => typeof value === 'string' && /^[1-9]\d{0,29}$/.test(value);
 export function publicBilibiliUrl(value) {
-  try { const u = new URL(value); return u.origin === 'https://www.bilibili.com' && /^\/(?:read\/cv[1-9]\d*|opus\/[1-9]\d*)\/?$/.test(u.pathname) && !u.search && !u.hash; } catch { return false; }
+  try { const u = new URL(value); return u.origin === 'https://www.bilibili.com' && !u.username && !u.password && /^\/(?:read\/cv[1-9]\d*|opus\/[1-9]\d*)\/?$/.test(u.pathname) && !u.search && !u.hash; } catch { return false; }
 }
 export function bilibiliImageUrl(value) {
   try {
@@ -61,7 +61,11 @@ export function validateBilibiliRegistry(registry, config) {
     if (entry.publicUrl !== undefined && !publicBilibiliUrl(entry.publicUrl)) fail('REGISTRY_INVALID', 'Invalid public URL.');
     if (entry.stage === 'published' && !entry.publicUrl) fail('REGISTRY_INVALID', 'Published state requires a verified public URL.');
     if (['sourceHash', 'sourceCommit', 'renderHash'].some(key => entry[key] !== undefined && !new RegExp(key === 'sourceCommit' ? '^[a-f0-9]{40}$' : '^[a-f0-9]{64}$').test(entry[key]))) fail('REGISTRY_INVALID', 'Invalid revision or content hash.');
-    if (Object.keys(entry).some(key => !['id', 'stage', 'sourceUrl', 'sourceHash', 'sourceCommit', 'renderHash', 'publicUrl', 'images', 'renderedLinks'].includes(key))) fail('REGISTRY_INVALID', 'Unexpected registry field.');
+    if (Object.keys(entry).some(key => !['id', 'stage', 'sourceUrl', 'sourceHash', 'sourceCommit', 'renderHash', 'publicUrl', 'images', 'renderedLinks', 'pending'].includes(key))) fail('REGISTRY_INVALID', 'Unexpected registry field.');
+    if (entry.pending !== undefined && (!['submitting', 'review_pending'].includes(entry.stage)
+      || typeof entry.pending?.title !== 'string' || typeof entry.pending.html !== 'string'
+      || !entry.pending.title.trim() || !entry.pending.html.trim() || Object.keys(entry.pending).length !== 2
+      || !entry.sourceHash || !entry.renderHash)) fail('REGISTRY_INVALID', 'The pending submission snapshot is invalid.');
     if (entry.renderedLinks !== undefined && (!entry.renderedLinks || typeof entry.renderedLinks !== 'object' || Array.isArray(entry.renderedLinks)
         || Object.entries(entry.renderedLinks).some(([slug, url]) => !/^[a-z0-9][a-z0-9-]*$/.test(slug) || !publicBilibiliUrl(url)))) fail('REGISTRY_INVALID', 'Invalid links from the saved Bilibili rendering.');
     if (entry.images && (typeof entry.images !== 'object' || Array.isArray(entry.images) || Object.entries(entry.images).some(([hash, url]) => !/^[a-f0-9]{64}$/.test(hash) || bilibiliImageUrl(url) !== url))) fail('REGISTRY_INVALID', 'Image records must contain stable Bilibili CDN URLs only.');
@@ -109,17 +113,23 @@ function rewriteBilibiliLink(href, config, articles) {
   return u.href;
 }
 
-function appendBilibiliNavigation($, article, config, articles, legacyNavigation) {
-  if (!article.data.series) return;
-  const members = [...articles.values()].filter(item => item.data.series === article.data.series && !item.data.draft
-    && (!legacyNavigation || item.slug === article.slug || config.articles[item.slug]?.published)).sort((a, b) => a.data.seriesOrder - b.data.seriesOrder);
+export function bilibiliSeriesNeighbors(article, articles, include = () => true) {
+  if (!article.data.series) return [];
+  const members = [...articles.values()].filter(item => item.data.series === article.data.series && !item.data.draft && include(item))
+    .sort((a, b) => a.data.seriesOrder - b.data.seriesOrder);
   if (new Set(members.map(item => item.data.seriesOrder)).size !== members.length) fail('SOURCE_INVALID', 'Duplicate series order.');
-  const i = members.findIndex(item => item.slug === article.slug);
+  const index = members.findIndex(item => item.slug === article.slug);
+  return [members[index - 1], members[index + 1]];
+}
+
+function appendBilibiliNavigation($, article, config, articles, legacyNavigation) {
+  const [previous, next] = bilibiliSeriesNeighbors(article, articles,
+    item => !legacyNavigation || item.slug === article.slug || config.articles[item.slug]?.published);
   const authored = new Set($('a[href]').toArray().flatMap(link => {
     const direction = /^(上一篇|下一篇)(?:[：:\s]|$)/u.exec($(link).text().trim())?.[1];
     return direction ? [`${direction} ${$(link).attr('href')}`] : [];
   }));
-  const links = [[members[i - 1], '上一篇'], [members[i + 1], '下一篇']].flatMap(([item, label]) => {
+  const links = [[previous, '上一篇'], [next, '下一篇']].flatMap(([item, label]) => {
     const binding = item && config.articles[item.slug];
     const url = binding?.published && binding.publicUrl;
     if (!url || !legacyNavigation && authored.has(`${label} ${url}`)) return [];

@@ -8,6 +8,7 @@ import { loadArticles, renderArticle, validateConfig, writeJson, redactImageUrls
 import { prepareAsset, readImageCache, saveImageCache } from './assets.mjs';
 import { launchSession, ZhihuEditor } from './browser.mjs';
 import { FileRegistry, GitHubRegistry, effectiveConfig } from './registry.mjs';
+import { closeBrowser, logStage, withTimeout } from './browser-timeout.mjs';
 import { synchronize } from './synchronize.mjs';
 import { sourceSettings } from './source.mjs';
 
@@ -25,8 +26,14 @@ const output = path.resolve(values.output ?? path.join(work, 'output'));
 const cacheFile = path.resolve(values.cache ?? path.join(work, 'cache/images.json'));
 const sourceRoot = path.resolve(values['source-root']);
 const report = { version: 1, mode: values.mode, policy: 'blog_wins_on_every_trigger', reader: 'website-article', status: 'running', articles: [] };
+// Capture credentials before starting any Git or Chromium child process.
+const token = process.env.GITHUB_TOKEN;
+const serialized = process.env.ZHIHU_STORAGE_STATE;
+delete process.env.GITHUB_TOKEN;
+delete process.env.ZHIHU_STORAGE_STATE;
 let session;
 let registry;
+let forceExit = false;
 try {
   const config = validateConfig(JSON.parse(await fs.readFile(path.resolve(sourceRoot, values.config ?? 'article-sync.json'), 'utf8')));
   const articles = await loadArticles(sourceRoot, config);
@@ -39,8 +46,8 @@ try {
     const dirty = execFileSync('git', ['-C', sourceRoot, 'status', '--porcelain', '--untracked-files=all', '--', sourceSettings(config).articlesDir, ...sourceSettings(config).assetDirs, path.resolve(sourceRoot, values.config ?? 'article-sync.json')], { encoding: 'utf8' }).trim();
     if (dirty) fail('SOURCE_DIRTY', 'Apply mode accepts only committed article and asset content. Use plan mode for local drafts.');
   }
-  const store = values.mode !== 'plan' && config.newArticles && process.env.GITHUB_TOKEN && process.env.GITHUB_REPOSITORY
-    ? new GitHubRegistry(config, { repository: process.env.GITHUB_REPOSITORY, token: process.env.GITHUB_TOKEN })
+  const store = values.mode !== 'plan' && config.newArticles && token && process.env.GITHUB_REPOSITORY
+    ? new GitHubRegistry(config, { repository: process.env.GITHUB_REPOSITORY, token })
     : new FileRegistry(values.registry, config);
   registry = await store.load();
   const effective = effectiveConfig(config, registry, articles);
@@ -74,8 +81,15 @@ try {
     report.articles.push(...items.map(({ prepared, assets }) => ({ slug: prepared.slug, id: prepared.id, status: effective.articles[prepared.slug].published ? 'planned' : 'planned_new', images: assets.length, notices: prepared.notices })));
   } else {
     const stateFile = values['state-file'] ?? process.env.ZHIHU_STORAGE_STATE_FILE;
-    if (!stateFile) fail('AUTH_REQUIRED', 'A dedicated Zhihu storage-state file is required.');
-    session = await launchSession(stateFile, { headed: values.headed });
+    if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Zhihu session is required.');
+    const start = performance.now();
+    logStage({ phase: 'browser.launch', event: 'start' });
+    session = await withTimeout(launchSession(stateFile, {
+      headed: values.headed,
+      serialized: stateFile ? undefined : serialized,
+      readOnly: values.mode === 'verify',
+    }), 40_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.launch');
+    logStage({ phase: 'browser.launch', event: 'end', elapsedMs: Math.round(performance.now() - start) });
     const editor = new ZhihuEditor(session.context);
     const cache = await readImageCache(cacheFile);
     await synchronize({ config, registry, store, articles, items, mode: values.mode, editor, cache, saveCache: () => saveImageCache(cacheFile, cache), output, sourceCommit: sourceSha, report });
@@ -87,12 +101,34 @@ try {
 } catch (error) {
   report.status = 'failed';
   report.code = error.code ?? 'SYNC_FAILED';
+  if (error.cleanup) report.cleanup = error.cleanup;
+  if (report.code === 'BROWSER_LAUNCH_TIMEOUT' || error.cleanup) forceExit = true;
   console.error(report.code);
   process.exitCode = 1;
 } finally {
-  if (session) await session.browser.close();
+  for (const item of report.articles.filter(item => item.status === 'failed')) {
+    await writeJson(path.join(output, item.slug, 'failure.json'), item);
+  }
+  const reportFile = path.join(output, 'report.json');
+  const failureFile = path.join(output, 'failure.json');
+  const failures = report.articles.filter(item => item.status === 'failed');
+  const primaryFailure = failures.find(item => item.code === report.code) ?? failures[0];
+  if (primaryFailure) report.code ??= primaryFailure.code;
+  if (report.status === 'failed') await writeJson(failureFile, primaryFailure ?? { code: report.code });
+  // Persist the outcome even when Playwright cannot shut down.
+  await writeJson(reportFile, report);
   if (registry) await writeJson(path.join(output, 'registry.json'), registry);
-  await writeJson(path.join(output, 'report.json'), report);
+  if (session) {
+    try { await closeBrowser(session.browser); }
+    catch (error) {
+      report.status = 'failed';
+      report.code ??= primaryFailure?.code ?? error.code;
+      report.cleanup = { code: error.code, ...error.diagnostic };
+      await writeJson(failureFile, { ...(primaryFailure ?? { code: report.code }), cleanup: report.cleanup });
+      await writeJson(reportFile, report);
+      forceExit = true;
+    }
+  }
   if (process.env.GITHUB_STEP_SUMMARY) {
     const lines = ['## Article Sync Action — Zhihu', `- Mode: ${report.mode}`, `- Reader: ${report.reader}`, `- Result: ${report.status}`, `- Source: ${report.sourceCommit ?? 'unavailable'}`, ...report.articles.map(item => `- ${item.slug}: ${item.status}${item.code ? ' / ' + item.code : ''}`)];
     if (report.code) lines.push(`- Error: ${report.code}`);
@@ -100,3 +136,6 @@ try {
   }
   console.log(`Report: ${path.join(output, 'report.json')}`);
 }
+
+// A stuck Playwright transport can keep Node alive after all evidence is flushed.
+if (forceExit) process.exit(1);

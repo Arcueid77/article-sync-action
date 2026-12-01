@@ -8,9 +8,10 @@ import { loadArticles, writeJson, fail } from './core.mjs';
 import { sourceSettings } from './source.mjs';
 import { FileRegistry, GitHubRegistry } from './registry.mjs';
 import { launchSession } from './browser.mjs';
+import { closeBrowser } from './browser-timeout.mjs';
 import { validateBilibiliConfig, emptyBilibiliRegistry, validateBilibiliRegistry, effectiveBilibiliConfig, renderBilibiliArticle, prepareBilibiliAsset } from './bilibili.mjs';
 import { BilibiliEditor } from './bilibili-browser.mjs';
-import { synchronizeBilibili } from './bilibili-sync.mjs';
+import { bilibiliContentHash, prepareBilibiliSync, synchronizeBilibili } from './bilibili-sync.mjs';
 
 const token = process.env.GITHUB_TOKEN;
 const serialized = process.env.BILIBILI_STORAGE_STATE;
@@ -56,32 +57,57 @@ try {
     const article = articles.get(slug);
     if (!article || !effective.articles[slug]?.enabled) fail('ARTICLE_DISABLED', 'Selected article is missing or disabled.');
     if (article.data.draft || article.data.bilibili === false) { report.articles.push({ slug, status: 'skipped' }); continue; }
-    const prepared = renderBilibiliArticle(article, effective, articles);
-    const assets = [];
-    for (const asset of prepared.assets) assets.push(await prepareBilibiliAsset(asset, prepared, sourceRoot, config, path.join(work, 'assets')));
-    const directory = path.join(output, slug);
-    await fs.mkdir(directory, { recursive: true });
-    const preview = load(prepared.html, null, false);
-    for (const asset of assets) preview(`img[src="https://asset.invalid/${asset.key}"]`).attr('src', `data:${path.extname(asset.file) === '.png' ? 'image/png' : 'image/jpeg'};base64,${(await fs.readFile(asset.file)).toString('base64')}`);
-    await fs.writeFile(path.join(directory, 'preview.html'), '<!doctype html><meta charset="utf-8"><style>body{max-width:760px;margin:40px auto;font:16px/1.8 sans-serif;padding:0 20px}img{max-width:100%;height:auto}pre{white-space:pre-wrap;background:#eee;padding:16px}</style>' + preview.html());
-    await writeJson(path.join(directory, 'plan.json'), { slug, title: prepared.title, sourceHash: prepared.sourceHash, notices: prepared.notices, images: assets.length });
-    items.push({ prepared, assets });
+    try {
+      const prepared = renderBilibiliArticle(article, effective, articles);
+      const assets = [];
+      for (const asset of prepared.assets) assets.push(await prepareBilibiliAsset(asset, prepared, sourceRoot, config, path.join(work, 'assets')));
+      const directory = path.join(output, slug);
+      await fs.mkdir(directory, { recursive: true });
+      const preview = load(prepared.html, null, false);
+      for (const asset of assets) preview(`img[src="https://asset.invalid/${asset.key}"]`).attr('src', `data:${path.extname(asset.file) === '.png' ? 'image/png' : 'image/jpeg'};base64,${(await fs.readFile(asset.file)).toString('base64')}`);
+      await fs.writeFile(path.join(directory, 'preview.html'), '<!doctype html><meta charset="utf-8"><style>body{max-width:760px;margin:40px auto;font:16px/1.8 sans-serif;padding:0 20px}img{max-width:100%;height:auto}pre{white-space:pre-wrap;background:#eee;padding:16px}</style>' + preview.html());
+      await writeJson(path.join(directory, 'plan.json'), { slug, title: prepared.title, sourceHash: prepared.sourceHash, notices: prepared.notices, images: assets.length });
+      items.push({ prepared, assets });
+    } catch (error) {
+      if (values.mode !== 'apply') throw error;
+      report.articles.push({ slug, status: 'failed', code: error.code ?? 'BILIBILI_PREPARATION_FAILED' });
+    }
   }
   if (values.mode === 'plan') report.articles.push(...items.map(({ prepared }) => ({ slug: prepared.slug, status: 'planned', id: prepared.id })));
   else {
-    const stateFile = values['state-file'] ?? process.env.BILIBILI_STORAGE_STATE_FILE;
-    if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Bilibili storage state is required.');
-    const serviceWorkers = ['inspect', 'apply', 'reconcile'].includes(values.mode) ? 'block' : undefined;
-    session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili', serialized: serialized || undefined, serviceWorkers });
-    if (['inspect', 'reconcile'].includes(values.mode)) await session.context.routeWebSocket('**/*', route => route.close());
-    await synchronizeBilibili({ config, registry, store, articles, items, mode: values.mode, editor: new BilibiliEditor(session.context), output, sourceCommit, report });
+    // On quiet deployments and review checks, a known content fingerprint needs no browser visit.
+    const unchanged = values.mode === 'apply' && items.every(item => {
+      const entry = registry.articles[item.prepared.slug];
+      if (entry?.stage !== 'published') return false;
+      const { prepared, expected } = prepareBilibiliSync({ config, registry, articles, item, mode: values.mode, entry });
+      return entry.sourceHash === prepared.sourceHash && expected && bilibiliContentHash(expected) === entry.renderHash;
+    });
+    if (unchanged) {
+      for (const { prepared } of items) {
+        const { id, publicUrl } = registry.articles[prepared.slug];
+        report.articles.push({ slug: prepared.slug, id, status: 'unchanged', publicUrl });
+      }
+    } else {
+      const stateFile = values['state-file'] ?? process.env.BILIBILI_STORAGE_STATE_FILE;
+      if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Bilibili storage state is required.');
+      const readOnly = ['verify', 'inspect', 'reconcile'].includes(values.mode);
+      session = await launchSession(stateFile, { headed: values.headed, platform: 'bilibili', serialized: serialized || undefined, readOnly, serviceWorkers: values.mode === 'apply' ? 'block' : undefined });
+      if (readOnly) await session.context.routeWebSocket('**/*', route => route.close());
+      await synchronizeBilibili({ config, registry, store, articles, items, mode: values.mode, editor: new BilibiliEditor(session.context), output, sourceCommit, report, all: values.article === 'all' });
+    }
   }
   report.status = report.articles.some(article => article.status === 'failed') ? 'failed' : report.articles.some(article => article.status === 'different') ? 'different' : report.articles.some(article => ['review_pending', 'new_article'].includes(article.status)) ? 'pending' : 'success';
   if (['failed', 'different'].includes(report.status)) process.exitCode = 1;
 } catch (error) { report.status = 'failed'; report.code = error.code ?? 'BILIBILI_SYNC_FAILED'; process.exitCode = 1; }
 finally {
-  if (session) await session.browser.close();
-  if (registry) await writeJson(path.join(output, 'registry.json'), registry);
+  if (session) {
+    try { await closeBrowser(session.browser); }
+    catch (error) { report.status = 'failed'; report.code ??= error.code; process.exitCode = 1; }
+  }
+  if (registry) {
+    const articles = Object.fromEntries(Object.entries(registry.articles).map(([slug, { pending, ...entry }]) => [slug, entry]));
+    await writeJson(path.join(output, 'registry.json'), { ...registry, articles });
+  }
   await writeJson(path.join(output, 'report.json'), report);
   if (process.env.GITHUB_STEP_SUMMARY) await fs.appendFile(process.env.GITHUB_STEP_SUMMARY, ['## Article Sync Action — Bilibili', `- Mode: ${report.mode}`, `- Result: ${report.status}`, ...report.articles.map(article => `- ${article.slug}: ${article.status}${article.code ? ' / ' + article.code : ''}`), report.code ? `- Error: ${report.code}` : ''].join('\n') + '\n');
   for (const article of report.articles) console.log(`${article.slug}: ${article.status}${article.code ? ' (' + article.code + ')' : ''}`);

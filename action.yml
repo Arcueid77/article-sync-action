@@ -22,6 +22,8 @@ inputs:
     default: article-sync.json
   expected-sha:
     description: Optional full commit SHA that must match the source checkout.
+  deployed-by:
+    description: Optional deployment workflow filename whose latest successful push is required for automatic synchronization.
   zhihu-storage-state:
     description: Dedicated Zhihu session JSON from an Actions Secret. Unused in plan mode.
   bilibili-storage-state:
@@ -70,6 +72,7 @@ runs:
         SYNC_ARTICLE: ${{ inputs.article }}
         SYNC_SOURCE_ROOT: ${{ inputs.source-root }}
         SYNC_CONFIG: ${{ inputs.config }}
+        SYNC_DEPLOYMENT_WORKFLOW: ${{ inputs.deployed-by }}
         SYNC_EXPECTED_SHA: ${{ inputs.expected-sha }}
         ZHIHU_STORAGE_STATE: ${{ inputs.mode != 'plan' && inputs.zhihu-storage-state || '' }}
         BILIBILI_STORAGE_STATE: ${{ inputs.mode != 'plan' && inputs.bilibili-storage-state || '' }}

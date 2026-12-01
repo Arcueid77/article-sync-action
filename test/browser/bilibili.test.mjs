@@ -85,6 +85,18 @@ async function modernFixture(t, options = {}) {
   const context = await browser.newContext();
   t.after(() => browser.close());
   await context.route('https://article.biliimg.com/**', route => route.fulfill({ contentType: 'image/png', body: png }));
+  const opusId = '1234567890123456789', cvId = '58', collectionId = '77';
+  state.updates = 0;
+  const publicUrl = 'https://www.bilibili.com/opus/' + opusId;
+  await context.route('https://api.bilibili.com/x/article/creative/article/view?aid=58', route => route.fulfill({
+    headers: { 'access-control-allow-origin': 'https://member.bilibili.com' },
+    json: { code: 0, data: { id: cvId, dyn_id_str: opusId, title: state.title, list: { id: collectionId } } },
+  }));
+  await context.route('https://api.bilibili.com/x/dynamic/feed/edit/opus', route => {
+    state.updates++;
+    state.updatePayload = route.request().postDataJSON();
+    return route.fulfill({ headers: { 'access-control-allow-origin': 'https://member.bilibili.com' }, json: { code: 0, data: { opus_id: opusId } } });
+  });
   await context.route('https://api.bilibili.com/x/dynamic/feed/create/opus', route => {
     state.submits++;
     return route.fulfill({ headers: { 'access-control-allow-origin': 'https://member.bilibili.com' }, json: { code: 0, data: { opus_id: '1234567890123456789' } } });
@@ -100,14 +112,22 @@ async function modernFixture(t, options = {}) {
     }
     if (url.pathname === '/upload') { state.uploads++; return json({ code: 0, data: { image_url: cdn } }); }
     if (url.pathname === '/external-import') { state.externalImports++; return json({ code: 0 }); }
-    if (url.pathname === '/platform/upload/text/new-edit') return route.fulfill({ contentType: 'text/html', body: '<iframe style="width:900px;height:850px" src="/york/read-editor?aid=42"></iframe>' });
+    if (url.pathname === '/platform/upload/text/new-edit') {
+      const query = url.searchParams.get('type') === '3' ? 'aid=58&type=3' : 'aid=42';
+      return route.fulfill({ contentType: 'text/html', body: '<iframe style="width:900px;height:850px" src="/york/read-editor?' + query + '"></iframe>' });
+    }
     if (url.pathname === '/york/read-editor') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><style>[contenteditable="true"]{min-height:200px}</style>
       <textarea placeholder="请输入标题"></textarea><div class="ProseMirror" contenteditable="true"></div><div class="ProseMirror" contenteditable="false">预览</div>
       <eva3-toolbar-image>图片</eva3-toolbar-image><button id="save">保存为草稿</button><button id="publish">发布</button>
       <div><span>可见范围</span><button>${options.private ? '仅自己可见' : '公开'}</button></div>
       <script>
       const body=document.querySelector('[contenteditable="true"]'),title=document.querySelector('textarea');
-      setTimeout(async()=>{const {data}=await (await fetch('/x/dynamic/feed/article/draft/view?article_id=42')).json();title.value=data.draft.title;body.innerHTML=${JSON.stringify(state.html)};},80);
+      const publishedEdit=new URLSearchParams(location.search).get('type')==='3';
+      setTimeout(async()=>{
+        const url=publishedEdit?'https://api.bilibili.com/x/article/creative/article/view?aid=58':'/x/dynamic/feed/article/draft/view?article_id=42';
+        const {data}=await (await fetch(url)).json();
+        title.value=publishedEdit?data.title:data.draft.title;body.innerHTML=${JSON.stringify(state.html)};
+      },80);
       body.addEventListener('paste',event=>{
         event.preventDefault();const parsed=new DOMParser().parseFromString(event.clipboardData.getData('text/html'),'text/html');
         for (const span of parsed.querySelectorAll('span[style]')) {
@@ -130,7 +150,11 @@ async function modernFixture(t, options = {}) {
       });
       save.onclick=()=>fetch('/x/dynamic/feed/article/draft/add',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:title.value,html:body.innerHTML})});
       publish.onclick=()=>{
-        const send=()=>fetch('https://api.bilibili.com/x/dynamic/feed/create/opus',{method:'POST'}).catch(()=>{});
+        const send=()=>{
+          if(!publishedEdit)return fetch('https://api.bilibili.com/x/dynamic/feed/create/opus',{method:'POST'}).catch(()=>{});
+          const payload={dyn_id_str:${JSON.stringify(options.wrongUpdateId ? '98765' : opusId)},opus_req:{opus:{title:title.value,article:{list_id:${JSON.stringify(collectionId)}}}}};
+          return fetch('https://api.bilibili.com/x/dynamic/feed/edit/opus',{method:'POST',body:JSON.stringify(payload)}).catch(()=>{});
+        };
         send();
         if (${Boolean(options.doubleSend)}) send();
       };
@@ -143,7 +167,8 @@ async function modernFixture(t, options = {}) {
   });
   const editor = new BilibiliEditor(context, { accountUrl: 'https://member.bilibili.com/nav' });
   const output = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-modern-test-'));
-  return { state, editor, output };
+  const published = { title: state.title, html: state.html, publicUrl, cvId, opusId, collectionId };
+  return { state, editor, output, published };
 }
 
 test('modern iframe waits for server hydration and preserves native image identity and captions', async t => {
@@ -202,4 +227,33 @@ test('modern paste keeps Markdown filenames and code URLs copyable and unlinked'
   assert.doesNotMatch(saved.html, /href|⋅|∶/i);
   assert.equal(f.state.saves, 1);
   assert.equal(f.state.submits, 0);
+});
+
+test('the native editor updates the confirmed original and keeps the existing collection', async t => {
+  const f = await modernFixture(t, { doubleSend: true });
+  const prepared = { title: '更新原标题', html: '<p>更新正文</p>' };
+  const entry = { id: '42', publicUrl: f.published.publicUrl };
+  const inspection = await f.editor.inspectPublishedEditing(f.published);
+  assert.equal(inspection.cvId, '58');
+  assert.equal(inspection.collectionId, '77');
+  assert.equal(inspection.verifiedRequest, true);
+  assert.equal(f.state.updates, 0);
+  let checkpoints = 0;
+  await f.editor.updatePublished(entry, f.published, prepared, [], async () => {}, f.output, async expected => {
+    assert.deepEqual(expected, prepared);
+    assert.equal(f.state.updates, 0);
+    checkpoints++;
+  });
+  assert.equal(checkpoints, 1);
+  assert.equal(f.state.updates, 1);
+  assert.equal(f.state.updatePayload.dyn_id_str, f.published.opusId);
+  assert.equal(f.state.updatePayload.opus_req.opus.article.list_id, '77');
+  assert.equal(f.state.saves + f.state.submits, 0);
+});
+
+test('the published editor blocks a mismatched write before the request can reach Bilibili', async t => {
+  const f = await modernFixture(t, { wrongUpdateId: true });
+  const prepared = { title: '更新原标题', html: '<p>更新正文</p>' };
+  await assert.rejects(f.editor.updatePublished({ id: '42', publicUrl: f.published.publicUrl }, f.published, prepared, [], async () => {}, f.output, async () => {}), { code: 'PUBLISH_NOT_SENT' });
+  assert.equal(f.state.updates + f.state.saves + f.state.submits, 0);
 });

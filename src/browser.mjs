@@ -2,7 +2,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { articleUrl, compareArticle, describeHtml, fail, isZhihuImage, materializeImages, normalizeText, redactImageUrls, validImageReference, writeJson } from './core.mjs';
+import { readOwnArticles } from './author-list.mjs';
+import { closeBrowser, logStage, withTimeout } from './browser-timeout.mjs';
 import { editorMetadata, publishedArticle } from './web.mjs';
+const evaluatePage = (page, fn, arg) => withTimeout(page.evaluate(fn, arg), 25_000, 'BROWSER_EVALUATION_TIMEOUT', 'page.evaluate');
+async function closePage(page) {
+  try { await withTimeout(page.close(), 5000, 'BROWSER_CLOSE_FAILED', 'page.close'); }
+  catch { fail('BROWSER_CLOSE_FAILED', 'The editor page did not close.'); }
+}
 const imageIdentity = value => {
   if (!value) return null;
   const url = new URL(value);
@@ -19,7 +26,7 @@ async function loadImages(page, rootSelector) {
 }
 
 async function loadImageUrls(page, urls) {
-  return page.evaluate(async urls => (await Promise.all(urls.map(url => new Promise(resolve => {
+  return evaluatePage(page, async urls => (await Promise.all(urls.map(url => new Promise(resolve => {
     const image = new Image();
     const timer = setTimeout(() => resolve(false), 20_000);
     image.onload = () => { clearTimeout(timer); resolve(image.naturalWidth > 0); };
@@ -40,52 +47,50 @@ export async function readStorageState(file, platform = 'zhihu', serialized) {
   return state;
 }
 
-export async function launchSession(stateFile, { headed = false, platform = 'zhihu', serialized, serviceWorkers } = {}) {
+const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
+const readsOnly = route => readMethods.has(route.request().method()) ? route.fallback() : route.abort('blockedbyclient');
+
+export async function launchSession(stateFile, { headed = false, platform = 'zhihu', serialized, readOnly = false, serviceWorkers } = {}) {
   const storageState = await readStorageState(stateFile, platform, serialized);
-  const browser = await chromium.launch({ headless: !headed });
-  const context = await browser.newContext({ storageState, serviceWorkers, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 1000 } });
-  context.setDefaultTimeout(15_000);
-  return { browser, context };
+  const browser = await chromium.launch({ headless: !headed, timeout: 30_000 });
+  try {
+    const context = await withTimeout(browser.newContext({
+      storageState,
+      locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
+      viewport: { width: 1440, height: 1000 },
+      serviceWorkers: readOnly ? 'block' : serviceWorkers,
+    }), 15_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.open');
+    if (readOnly) {
+      // The editor can autosave during page load, without any input from us.
+      const routeReadsOnly = context.route(/^https?:\/\//, readsOnly);
+      await withTimeout(routeReadsOnly, 5_000, 'BROWSER_LAUNCH_TIMEOUT', 'browser.context.read-only');
+    }
+    context.setDefaultTimeout(15_000);
+    return { browser, context };
+  } catch (error) {
+    try { await closeBrowser(browser); }
+    catch (cleanup) { error.cleanup = { code: cleanup.code, ...cleanup.diagnostic }; }
+    throw error;
+  }
 }
 
 export class ZhihuEditor {
-  constructor(context, { urlFor = articleUrl, writerUrl = 'https://zhuanlan.zhihu.com/write', profileFor = author => `https://www.zhihu.com/people/${author}/posts`, anonymousContextFactory } = {}) {
+  constructor(context, { urlFor = articleUrl, writerUrl = 'https://zhuanlan.zhihu.com/write', profileFor = author => `https://www.zhihu.com/people/${author}/posts`, anonymousContextFactory, publishedImageRetryDelays = [10_000, 30_000] } = {}) {
     this.context = context;
     this.urlFor = urlFor;
     this.writerUrl = writerUrl;
     this.profileFor = profileFor;
     this.uploadReferences = new Map();
+    this.publishedImageRetryDelays = publishedImageRetryDelays;
     this.anonymousContextFactory = anonymousContextFactory ?? (options => this.context.browser().newContext(options));
   }
 
   async ownArticles(authorUrlToken) {
-    const page = await this.context.newPage();
-    try {
-      await page.goto(this.profileFor(authorUrlToken), { waitUntil: 'domcontentloaded', timeout: 45_000 });
-      const me = await page.evaluate(async () => {
-        const response = await fetch('/api/v4/me', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(20_000) });
-        if (!response.ok) return null;
-        try { return { urlToken: (await response.json()).url_token }; } catch { return null; }
-      });
-      if (me?.urlToken !== authorUrlToken) fail('AUTHOR_MISMATCH', 'The authenticated account is not the configured author.');
-      const articles = [];
-      const seen = new Set();
-      for (let offset = 0; offset < 1000; offset += 20) {
-        const result = await page.evaluate(async ({ author, offset }) => {
-          const response = await fetch(`/api/v4/members/${author}/articles?offset=${offset}&limit=20`, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(20_000) });
-          let data; try { data = await response.json(); } catch { /* Validate without upstream diagnostic text. */ }
-          return { status: response.status, data };
-        }, { author: authorUrlToken, offset });
-        if (result.status !== 200 || !Array.isArray(result.data?.data) || typeof result.data.paging?.is_end !== 'boolean') fail('AUTHOR_LIST_UNAVAILABLE', 'The owned article list could not be verified.');
-        for (const article of result.data.data) {
-          if (typeof article.id !== 'string' || !/^\d{5,30}$/.test(article.id) || typeof article.title !== 'string' || article.author?.url_token !== authorUrlToken || seen.has(article.id)) fail('AUTHOR_LIST_UNAVAILABLE', 'The owned article list contains ambiguous identities.');
-          seen.add(article.id); articles.push({ id: article.id, title: article.title });
-        }
-        if (result.data.paging.is_end) { this.verifiedAuthor = authorUrlToken; return articles; }
-        if (!result.data.data.length) break;
-      }
-      fail('AUTHOR_LIST_UNAVAILABLE', 'The complete owned article list could not be confirmed.');
-    } finally { await page.close(); }
+    this.verifiedAuthor = undefined;
+    const articles = await readOwnArticles(this.context, authorUrlToken, this.profileFor(authorUrlToken));
+    this.verifiedAuthor = authorUrlToken;
+    return articles;
   }
 
   async createDraft(prepared, onAllocated) {
@@ -106,11 +111,11 @@ export class ZhihuEditor {
       if (typeof data.id !== 'string' || !/^\d{5,30}$/.test(data.id)) fail('CREATE_OUTCOME_UNKNOWN', 'The allocated article ID could not be confirmed.');
       await onAllocated(data.id);
       return data.id;
-    } finally { await page.close(); }
+    } finally { await closePage(page); }
   }
 
   async publishedData(page, prepared) {
-    const result = await page.evaluate(async id => {
+    const result = await evaluatePage(page, async id => {
       try {
         const response = await fetch(`/api/articles/${id}`, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(20_000) });
         let data;
@@ -199,7 +204,7 @@ export class ZhihuEditor {
           await writeJson(path.join(outputDirectory, 'saved-draft.json'), { ...controls.savedArticle, ...controls.metadata });
           return;
         }
-      } finally { await page.close(); }
+      } finally { await closePage(page); }
       if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 2000));
     }
     fail('DRAFT_NOT_SAVED', 'The server has not saved the intended draft and settings; Update was not clicked.');
@@ -293,14 +298,14 @@ export class ZhihuEditor {
     try {
       const page = await context.newPage();
       return await loadImageUrls(page, urls);
-    } finally { await context.close(); }
+    } finally { await withTimeout(context.close(), 5000, 'BROWSER_CLOSE_FAILED', 'context.close'); }
   }
 
   async setBody(page, controls, prepared) {
     await controls.title.fill(prepared.title);
     await page.bringToFront();
     await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(page.url()).origin });
-    await page.evaluate(async html => {
+    await evaluatePage(page, async html => {
       const text = new DOMParser().parseFromString(html, 'text/html').body.textContent;
       await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([html], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }) })]);
     }, prepared.html);
@@ -341,7 +346,7 @@ export class ZhihuEditor {
     await controls.body.press('ControlOrMeta+V');
     } finally {
       // The paste event has captured its HTML; do not retain signed image URLs.
-      await page.evaluate(() => navigator.clipboard.writeText('')).catch(() => {});
+      await evaluatePage(page, () => navigator.clipboard.writeText('')).catch(() => {});
     }
     // Chromium and rich-text editors import HTML containing images asynchronously.
     // Wait on the intended text, not an arbitrary sleep or the keypress completing.
@@ -376,23 +381,35 @@ export class ZhihuEditor {
 
   async confirmPublished(prepared, original, outputDirectory) {
     for (let attempt = 0; attempt < 3; attempt++) {
+      const start = performance.now();
+      let retryDelay = 2000;
       const page = await this.context.newPage();
       try {
+        await withTimeout(page.route(/^https?:\/\//, readsOnly), 5_000, 'PUBLIC_VERIFY_ROUTE_TIMEOUT', 'publication.readback.route');
         const published = await this.publicArticle(page, prepared);
         const validation = compareArticle(prepared, published);
         validation.checks.metadata = sameMetadata(original, published);
         validation.ok = Object.values(validation.checks).every(Boolean);
-        if (validation.ok) { validation.checks.publicImages = await this.publicImagesLoad(published.imageUrls); validation.ok = Object.values(validation.checks).every(Boolean); }
+        if (validation.ok) {
+          validation.checks.publicImages = await this.publicImagesLoad(published.imageUrls);
+          validation.ok = Object.values(validation.checks).every(Boolean);
+        }
         await writeJson(path.join(outputDirectory, 'after.json'), published);
         await writeJson(path.join(outputDirectory, 'validation.json'), validation);
         if (validation.ok) {
           await page.screenshot({ path: path.join(outputDirectory, 'after.png') });
+          logStage({ phase: 'publication.readback', attempt: attempt + 1, event: 'verified', elapsedMs: Math.round(performance.now() - start) });
           return validation;
         }
+        logStage({ phase: 'publication.readback', attempt: attempt + 1, event: 'different', elapsedMs: Math.round(performance.now() - start) });
       } catch (error) {
+        const code = typeof error.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : 'PUBLIC_READ_FAILED';
+        logStage({ phase: 'publication.readback', attempt: attempt + 1, event: 'failed', code, elapsedMs: Math.round(performance.now() - start) });
         if (['ARTICLE_ACCESS_RESTRICTED', 'AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'COLUMN_MISMATCH', 'EDITOR_METADATA_INVALID', 'WEBSITE_ARTICLE_INVALID', 'WEBSITE_RATE_LIMITED'].includes(error.code) || attempt === 2) throw error;
-      } finally { await page.close(); }
-      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 2000));
+        // Newly published images can take longer to appear in the website response.
+        if (error.code === 'PUBLISHED_IMAGE_INVALID') retryDelay = this.publishedImageRetryDelays[attempt];
+      } finally { await closePage(page); }
+      if (attempt < 2 && retryDelay) await new Promise(resolve => setTimeout(resolve, retryDelay));
     }
     fail('PUBLIC_VERIFY_FAILED', 'The published article did not match the blog; publication was not repeated.');
   }
@@ -470,7 +487,7 @@ export class ZhihuEditor {
       if (error.editorSnapshot) await writeJson(path.join(outputDirectory, 'editor-format-failure.json'), error.editorSnapshot);
       await writeJson(path.join(outputDirectory, 'failure.json'), failure);
       return failure;
-    } finally { await writeJson(path.join(outputDirectory, 'new-editor-write-results.json'), writes); await page.close(); }
+    } finally { await writeJson(path.join(outputDirectory, 'new-editor-write-results.json'), writes); await closePage(page); }
   }
 
   async run(prepared, assets, cache, { mode, outputDirectory, saveCache = async () => {} }) {
@@ -538,31 +555,8 @@ export class ZhihuEditor {
       submitted = true;
       try { await page.getByRole('button', { name: '更新', exact: true }).click(); } catch { /* The click may already have submitted. Reconcile without clicking again. */ }
       try { await page.waitForURL(this.urlFor(prepared.id), { timeout: 30_000, waitUntil: 'domcontentloaded' }); } catch { /* Read-only reconciliation below. */ }
-      let validation;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const verificationPage = await this.context.newPage();
-        try {
-          const published = await this.publicArticle(verificationPage, prepared);
-          validation = compareArticle(expected, published);
-          validation.checks.metadata = sameMetadata(original, published);
-          validation.ok = Object.values(validation.checks).every(Boolean);
-          if (validation.ok) {
-            validation.checks.publicImages = await this.publicImagesLoad(published.imageUrls);
-            validation.ok = Object.values(validation.checks).every(Boolean);
-          }
-          await writeJson(path.join(outputDirectory, 'after.json'), published);
-          await writeJson(path.join(outputDirectory, 'validation.json'), validation);
-          if (validation.ok) {
-            await verificationPage.screenshot({ path: path.join(outputDirectory, 'after.png') });
-            return { status: 'updated', id: prepared.id, url: this.urlFor(prepared.id), validation, sourceHash: prepared.sourceHash };
-          }
-        } catch (error) {
-          if (['ARTICLE_ACCESS_RESTRICTED', 'AUTH_REQUIRED', 'AUTHOR_MISMATCH', 'COLUMN_MISMATCH', 'EDITOR_METADATA_INVALID', 'WEBSITE_ARTICLE_INVALID', 'WEBSITE_RATE_LIMITED'].includes(error.code)) throw error;
-          if (attempt === 2) throw error;
-        } finally { await verificationPage.close(); }
-        await new Promise(resolve => setTimeout(resolve, 2000));
-      }
-      fail('PUBLIC_VERIFY_FAILED', 'Published content or metadata did not match the source; the update was not submitted again.');
+      const validation = await this.confirmPublished(expected, original, outputDirectory);
+      return { status: 'updated', id: prepared.id, url: this.urlFor(prepared.id), validation, sourceHash: prepared.sourceHash };
     } catch (error) {
       const failure = { status: 'failed', code: error.code ?? (submitted ? 'WRITE_OUTCOME_UNKNOWN' : 'BROWSER_FAILED'), submitted, draftChanged, editorAccessible, id: prepared.id, sourceHash: prepared.sourceHash };
       if (error.validation) failure.validation = error.validation;
@@ -572,7 +566,7 @@ export class ZhihuEditor {
       return failure;
     } finally {
       await writeJson(path.join(outputDirectory, 'editor-write-results.json'), writes);
-      await page.close();
+      await closePage(page);
     }
   }
 }

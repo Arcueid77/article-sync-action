@@ -29,17 +29,24 @@ export function assertTrustedEvent(env, event, mode) {
 }
 
 export async function isLatestDeployment(env, event, fetchImpl = fetch) {
-  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_EVENT_NAME !== 'workflow_run') return true;
-  if (!env.GITHUB_TOKEN || !Number.isSafeInteger(event.workflow_run?.workflow_id)) fail('DEPLOYMENT_STATE_UNAVAILABLE', 'A token with actions read permission is required to verify the deployment.');
-  const url = `https://api.github.com/repos/${env.GITHUB_REPOSITORY}/actions/workflows/${event.workflow_run.workflow_id}/runs?branch=${encodeURIComponent(event.repository.default_branch)}&status=success&per_page=1`;
+  const workflowRun = env.GITHUB_EVENT_NAME === 'workflow_run';
+  const monitored = env.SYNC_DEPLOYMENT_WORKFLOW;
+  if (env.GITHUB_ACTIONS !== 'true' || !workflowRun && !(env.GITHUB_EVENT_NAME === 'schedule' && monitored)) return true;
+  const id = workflowRun ? event.workflow_run?.workflow_id : monitored;
+  const validWorkflow = workflowRun ? Number.isSafeInteger(id) : /^[\w.-]+\.ya?ml$/.test(id);
+  if (!env.GITHUB_TOKEN || !validWorkflow) fail('DEPLOYMENT_STATE_UNAVAILABLE', 'A token with actions read permission and a deployment workflow are required.');
+  const params = new URLSearchParams({ branch: event.repository.default_branch, status: 'success', per_page: '1', ...(monitored && { event: 'push' }) });
+  const url = new URL('/repos/' + env.GITHUB_REPOSITORY + '/actions/workflows/' + id + '/runs?' + params, 'https://api.github.com');
   let data;
   try {
-    const response = await fetchImpl(url, { headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
+    const response = await fetchImpl(url.href, { headers: { Authorization: 'Bearer ' + env.GITHUB_TOKEN, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
     if (!response.ok) fail('DEPLOYMENT_STATE_UNAVAILABLE', 'Cannot verify the newest successful deployment.');
     data = await response.json();
   } catch { fail('DEPLOYMENT_STATE_UNAVAILABLE', 'Cannot verify the newest successful deployment.'); }
-  if (!Array.isArray(data.workflow_runs) || !data.workflow_runs.length) fail('DEPLOYMENT_STATE_UNAVAILABLE', 'No successful deployment was returned.');
-  return data.workflow_runs[0].id === event.workflow_run.id;
+  const latest = data.workflow_runs?.[0];
+  if (!latest) fail('DEPLOYMENT_STATE_UNAVAILABLE', 'No successful deployment was returned.');
+  if (monitored && (latest.head_repository?.full_name !== env.GITHUB_REPOSITORY || latest.head_sha !== env.SYNC_EXPECTED_SHA || latest.event !== 'push')) return false;
+  return !workflowRun || latest.id === event.workflow_run.id;
 }
 
 export async function runAction(env = process.env) {
@@ -48,41 +55,26 @@ export async function runAction(env = process.env) {
   assertTrustedEvent(env, event, inputs.mode);
   const directory = await fs.mkdtemp(path.join(env.RUNNER_TEMP || os.tmpdir(), 'article-sync-'));
   const output = path.join(directory, 'output');
-  const stateFile = path.join(directory, 'private', 'state.json');
-  if (env.GITHUB_OUTPUT) await fs.appendFile(env.GITHUB_OUTPUT, `output-directory=${output}\nreport=${path.join(output, 'report.json')}\n`);
-  try {
-    if (inputs.mode !== 'plan' && !await isLatestDeployment(env, event)) {
-      await fs.mkdir(output, { recursive: true });
-      await fs.writeFile(path.join(output, 'report.json'), JSON.stringify({ version: 1, status: 'skipped', code: 'STALE_DEPLOYMENT', articles: [] }, null, 2) + '\n');
-      console.log('A newer deployment succeeded during setup; the old source was skipped.');
-      return 0;
-    }
-    if (inputs.mode !== 'plan') {
-      const secret = env[inputs.platform === 'bilibili' ? 'BILIBILI_STORAGE_STATE' : 'ZHIHU_STORAGE_STATE'];
-      if (!secret) fail('AUTH_REQUIRED', 'The selected platform storage state is required for online modes.');
-      if (inputs.platform === 'zhihu') {
-        await fs.mkdir(path.dirname(stateFile), { mode: 0o700 });
-        await fs.writeFile(stateFile, secret, { mode: 0o600 });
-      }
-    }
-    const args = [fileURLToPath(new URL(inputs.platform === 'bilibili' ? './bilibili-cli.mjs' : './cli.mjs', import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
-    if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
-    if (inputs.mode !== 'plan' && inputs.platform === 'zhihu') args.push('--state-file', stateFile);
-    const childEnv = { ...env };
-    delete childEnv.ZHIHU_STORAGE_STATE;
-    if (inputs.mode === 'plan' || inputs.platform !== 'bilibili') delete childEnv.BILIBILI_STORAGE_STATE;
-    delete childEnv.ZHIHU_STORAGE_STATE_FILE;
-    delete childEnv.BILIBILI_STORAGE_STATE_FILE;
-    // plan must never use an inherited publication token or session.
-    if (inputs.mode === 'plan') delete childEnv.GITHUB_TOKEN;
-    return await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, args, { env: childEnv, stdio: 'inherit', shell: false });
-      child.on('error', reject);
-      child.on('exit', code => resolve(code ?? 1));
-    });
-  } finally {
-    await fs.rm(stateFile, { force: true });
+  if (env.GITHUB_OUTPUT) await fs.appendFile(env.GITHUB_OUTPUT, 'output-directory=' + output + '\nreport=' + path.join(output, 'report.json') + '\n');
+  if (inputs.mode !== 'plan' && !await isLatestDeployment(env, event)) {
+    await fs.mkdir(output, { recursive: true });
+    await fs.writeFile(path.join(output, 'report.json'), JSON.stringify({ version: 1, status: 'skipped', code: 'STALE_DEPLOYMENT', articles: [] }, null, 2) + '\n');
+    console.log('A newer deployment succeeded during setup; the old source was skipped.');
+    return 0;
   }
+  const args = [fileURLToPath(new URL(inputs.platform === 'bilibili' ? './bilibili-cli.mjs' : './cli.mjs', import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
+  if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
+  const childEnv = { ...env };
+  delete childEnv.ZHIHU_STORAGE_STATE_FILE;
+  delete childEnv.BILIBILI_STORAGE_STATE_FILE;
+  if (inputs.mode === 'plan' || inputs.platform !== 'zhihu') delete childEnv.ZHIHU_STORAGE_STATE;
+  if (inputs.mode === 'plan' || inputs.platform !== 'bilibili') delete childEnv.BILIBILI_STORAGE_STATE;
+  if (inputs.mode === 'plan') delete childEnv.GITHUB_TOKEN;
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { env: childEnv, stdio: 'inherit', shell: false });
+    child.on('error', reject);
+    child.on('exit', code => resolve(code ?? 1));
+  });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

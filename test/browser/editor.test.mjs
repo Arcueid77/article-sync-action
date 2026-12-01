@@ -26,7 +26,7 @@ async function fixture(options = {}) {
     });
     return $.html();
   };
-  const state = { title: options.newDraft ? '' : '旧标题', html: options.newDraft ? '<p><br></p>' : '<p>旧正文</p>', articleState: options.newDraft ? 'draft' : 'published', draft: options.initialDraft ?? null, declaration: options.newDraft ? '无声明' : '包含 AI 辅助创作 作者对内容负责', columns: options.newDraft ? [] : ['c_12345'], updates: 0, uploads: 0, allocations: 0, publicReads: 0, websiteReads: 0, author: options.author ?? 'fixture-author' };
+  const state = { title: options.newDraft ? '' : '旧标题', html: options.newDraft ? '<p><br></p>' : '<p>旧正文</p>', articleState: options.newDraft ? 'draft' : 'published', draft: options.initialDraft ?? null, declaration: options.newDraft ? '无声明' : '包含 AI 辅助创作 作者对内容负责', columns: options.newDraft ? [] : ['c_12345'], updates: 0, uploads: 0, allocations: 0, publicReads: 0, websiteReads: 0, postPublicationReads: 0, readbackDraftWrites: 0, author: options.author ?? 'fixture-author' };
   if (options.legacyNoDeclaration) state.declaration = '无声明';
   const server = http.createServer(async (request, response) => {
     response.setHeader('content-type', 'text/html; charset=utf-8');
@@ -46,18 +46,28 @@ async function fixture(options = {}) {
     if (request.url === '/upload') { state.uploads++; response.end('{}'); return; }
     if (request.url === '/statement') { for await (const _chunk of request) { /* Publication-form choices are not saved in the draft. */ } response.end('{}'); return; }
     if (request.url === '/column') { state.columns = ['c_12345']; response.end('{}'); return; }
+    if (/^\/people\/[\w-]+\/posts$/.test(request.url)) { response.end('<!doctype html><title>Profile</title>'); return; }
     if (request.url === '/api/v4/me') { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ url_token: state.author })); return; }
     if (request.url.startsWith('/api/v4/members/')) { response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ data: [], paging: { is_end: true } })); return; }
     if (request.url === '/api/articles/drafts') { let text = ''; for await (const chunk of request) text += chunk; state.title = JSON.parse(text).title; state.allocations++; response.setHeader('content-type', 'application/json'); response.end(JSON.stringify({ id })); return; }
     if (request.url === `/api/articles/${id}`) {
       state.websiteReads++;
+      if (state.updates) state.postPublicationReads++;
       response.setHeader('content-type', 'application/json');
       const status = options.publishedStatus ?? (state.updates ? options.statusAfterPublication : undefined) ?? 200;
       if (status !== 200) { response.writeHead(status); response.end('{"message":"sensitive upstream detail"}'); return; }
-      response.end(JSON.stringify({ id, type: 'article', url: `https://zhuanlan.zhihu.com/p/${id}`, state: state.articleState, title: state.title, content: savedHtml(state.html), content_need_truncated: options.truncated ?? false, author: { url_token: state.author }, column: options.omitColumn ? undefined : state.columns.map(id => ({ id })), has_column: options.publishedHasColumn, topics: options.newDraft ? [] : [{ id: '21663433' }], image_url: options.newDraft ? '' : cdn, creation_disclaimer: options.legacyNoDeclaration ? undefined : state.declaration === '无声明' ? null : state.declaration }));
+      const content = state.updates && state.postPublicationReads <= (options.unreadyImageReads ?? 0)
+        ? savedHtml(state.html).replace(/(<img\b[^>]*\bsrc=)"[^"]*"/g, '$1"data:image/gif;base64,AAAA"')
+        : savedHtml(state.html);
+      response.end(JSON.stringify({ id, type: 'article', url: `https://zhuanlan.zhihu.com/p/${id}`, state: state.articleState, title: state.title, content, content_need_truncated: options.truncated ?? false, author: { url_token: state.author }, column: options.omitColumn ? undefined : state.columns.map(id => ({ id })), has_column: options.publishedHasColumn, topics: options.newDraft ? [] : [{ id: '21663433' }], image_url: options.newDraft ? '' : cdn, creation_disclaimer: options.legacyNoDeclaration ? undefined : state.declaration === '无声明' ? null : state.declaration }));
       return;
     }
     if (request.url === `/api/articles/${id}/draft`) {
+      if (request.method === 'PATCH') {
+        state.readbackDraftWrites++;
+        response.end('{}');
+        return;
+      }
       response.setHeader('content-type', 'application/json');
       if (options.missingMetadata) { response.writeHead(503); response.end('{}'); return; }
       response.end(JSON.stringify({ id, state: state.articleState, title: state.draft?.title ?? state.title, content: savedHtml(state.draft?.html ?? state.html), author: { url_token: state.author }, column: options.omitColumn ? undefined : state.columns, topics: options.newDraft ? [] : [{ id: '21663433' }], image_url: options.newDraft ? '' : cdn, creationStatement: options.legacyNoDeclaration || options.omitDraftStatement ? undefined : { disclaimer_status: state.declaration === '无声明' ? 'close' : 'open', disclaimer_desc: state.declaration } }));
@@ -68,6 +78,7 @@ async function fixture(options = {}) {
       response.end(`<!doctype html><meta charset="utf-8"><style>[contenteditable]{min-height:100px}</style><textarea placeholder="请输入标题（最多 100 个字）">${escapeHtml(editing.title)}</textarea><button id="picture">图片</button><input id="file" type="file" accept="${options.popupUpload ? 'image/png,image/jpeg' : 'image/*'}" hidden><input type="file" accept=".jpeg, .jpg, .png" hidden><div role="textbox" contenteditable="true">${editing.html}</div><button role="combobox" id="declaration">${escapeHtml(options.statementLabel ?? '无声明')}</button><div role="listbox" id="choices" hidden><button role="option">包含 AI 辅助创作 作者对内容负责</button><button role="option">无声明</button></div><button id="update">更新</button><script>
         const editor=document.querySelector('[contenteditable]');
         fetch('/api/articles/${id}/draft').catch(()=>{});
+        ${options.autosaveDuringPublishedReadback && state.updates ? "fetch('/api/articles/" + id + "/draft',{method:'PATCH'}).catch(()=>{});" : ''}
         let saveTimer;
         const saveDraft=()=>{clearTimeout(saveTimer);saveTimer=setTimeout(()=>fetch(location.pathname==='/write'?'/api/articles/drafts':'/draft-save',{method:'POST',body:JSON.stringify({title:document.querySelector('textarea').value,html:editor.innerHTML})}),${options.autosaveDelay ?? 0});};
         editor.addEventListener('input',saveDraft);
@@ -107,7 +118,7 @@ async function fixture(options = {}) {
     await anonymous.route('**/*', route => route.fulfill(options.ownerOnlyImages ? { status: 403, body: 'owner only' } : { contentType: 'image/png', body: png }));
     return anonymous;
   };
-  return { state, context, directory, prepared, adapter: new ZhihuEditor(context, { urlFor: target => base + '/p/' + target, writerUrl: base + '/write', profileFor: author => base + '/people/' + author + '/posts', anonymousContextFactory }), close: async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); } };
+  return { state, context, directory, prepared, adapter: new ZhihuEditor(context, { urlFor: target => base + '/p/' + target, writerUrl: base + '/write', profileFor: author => base + '/people/' + author + '/posts', anonymousContextFactory, publishedImageRetryDelays: [0, 0] }), close: async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); } };
 }
 
 test('a new article persists its allocated ID, publishes signed images once, and redacts every artifact', async () => {
@@ -440,6 +451,24 @@ test('website read refusal after publication cannot cause a second submit', asyn
     assert.equal(result.submitted, true);
     assert.equal(f.state.updates, 1);
     assert.equal(f.state.websiteReads, 2);
+  } finally { await f.close(); }
+});
+
+
+test('published images can settle on later reads without re-submitting or saving another draft', async () => {
+  const f = await fixture({ unreadyImageReads: 2, autosaveDuringPublishedReadback: true });
+  try {
+    const file = path.join(f.directory, 'article-image.png');
+    await fs.writeFile(file, png);
+    const prepared = { ...f.prepared, html: body + '<figure><img src="https://asset.invalid/asset-0"></figure>' };
+    const assets = [{ key: 'asset-0', hash: sha256(png), file }];
+    const result = await f.adapter.run(prepared, assets, { images: {} }, { mode: 'apply', outputDirectory: f.directory });
+    assert.equal(result.status, 'updated', JSON.stringify(result));
+    assert.equal(result.validation.checks.publicImages, true);
+    assert.equal(f.state.postPublicationReads, 3);
+    assert.equal(f.state.readbackDraftWrites, 0);
+    assert.equal(f.state.updates, 1);
+    assert.equal(f.state.uploads, 1);
   } finally { await f.close(); }
 });
 

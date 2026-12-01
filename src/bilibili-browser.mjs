@@ -14,7 +14,10 @@ export function allocatedId(data) {
 const bodySelector = '.ql-editor[contenteditable="true"],.ProseMirror[contenteditable="true"],[contenteditable="true"][data-placeholder*="正文"]';
 const savePaths = new Set(['/x/article/creative/draft/addupdate', '/x/dynamic/feed/article/draft/add', '/draft-save']);
 const opusCreatePath = '/x/dynamic/feed/create/opus';
+const opusEditPath = '/x/dynamic/feed/edit/opus';
+const articleDetailPath = '/x/article/creative/article/view';
 const opusCreateUrl = url => url.origin === 'https://api.bilibili.com' && url.pathname === opusCreatePath;
+const opusEditUrl = url => url.origin === 'https://api.bilibili.com' && url.pathname === opusEditPath;
 const publicAudiences = ['公开', '公开可见', '所有人', '所有人可见', '全部可见', '任何人可见', '全站可见', '全部用户可见'];
 const restrictedAudiences = ['仅自己', '仅自己可见', '仅粉丝可见', '粉丝可见', '互关可见', '好友可见', '私密', '仅登录用户可见'];
 
@@ -53,6 +56,20 @@ export function bilibiliInventory(data, kind) {
   const total = list?.page?.total ?? list?.page?.count;
   if (!Array.isArray(articles) || !Number.isSafeInteger(total) || total < 0) fail('ARTICLE_LIST_UNCONFIRMED', 'The owned article inventory is incomplete.');
   return { articles, total };
+}
+
+function matchesPublishedUpdate(request, published, controls, title) {
+  let data;
+  try { data = exactJson(request.postData()); } catch { return false; }
+  const target = published.opusId
+    ? data?.dyn_id_str === published.opusId && data.cvid_str === undefined
+    : data?.cvid_str === published.cvId && data.dyn_id_str === undefined;
+  const opus = data?.opus_req?.opus;
+  const cover = opus?.article?.cover?.[0]?.url;
+  return target && !Object.hasOwn(data, 'draft_id_str') && opus?.title === title
+    && String(opus.article?.list_id) === controls.collectionId
+    && (cover ? bilibiliImageUrl(cover) === controls.cover && controls.cover !== null : controls.cover === null)
+    && data.opus_req?.option?.private_pub === undefined && data.opus_req?.option?.only_fans === undefined;
 }
 
 export class BilibiliEditor {
@@ -113,6 +130,19 @@ export class BilibiliEditor {
       catch (error) { previewCode = error.code ?? 'SAVED_DRAFT_UNCONFIRMED'; }
     }
     return { matches, matchingDrafts, publicInventory: { covered, expected: knownTitles.length }, ...(draftValidation ? { draftValidation } : {}), ...(publicationForm ? { publicationForm } : {}), ...(previewCode ? { previewCode } : {}) };
+  }
+  async findPublishedCandidate(title) {
+    const rows = (await this.ownedInventory('article')).filter(row => row.title === title);
+    if (rows.length !== 1) return undefined;
+    const row = rows[0];
+    const opus = opusPublicationUrl({ data: row });
+    if (opus) return opus;
+    if (typeof row.view_url !== 'string') return undefined;
+    let url;
+    try { url = new URL(row.view_url, 'https://www.bilibili.com'); } catch { return undefined; }
+    if (url.protocol === 'http:' && url.hostname === 'www.bilibili.com') url.protocol = 'https:';
+    url.search = ''; url.hash = '';
+    return publicBilibiliUrl(url.href) ? url.href : undefined;
   }
   async controls(page) {
     if (/passport\.bilibili\.com/.test(page.url())) fail('AUTH_REQUIRED', 'Bilibili redirected to login.');
@@ -358,29 +388,32 @@ export class BilibiliEditor {
       }
     }
   }
+  async writeEditor(controls, prepared, assets, entry, onImage, outputDirectory) {
+    const uploaded = {};
+    for (const asset of assets) {
+      let url = entry.images?.[asset.hash];
+      if (url) {
+        const loaded = await controls.scope.evaluate(url => new Promise(resolve => { const image = new Image(); const timer = setTimeout(() => resolve(false), 15_000); image.onload = () => { clearTimeout(timer); resolve(image.naturalWidth > 0); }; image.onerror = () => { clearTimeout(timer); resolve(false); }; image.src = url; }), url);
+        if (!loaded) url = null;
+      }
+      if (!url) { url = await this.upload(controls, asset); await onImage(asset.hash, url); }
+      uploaded[asset.key] = url;
+    }
+    const expected = { ...prepared, html: materializeBilibiliImages(prepared.html, uploaded) };
+    await controls.title.fill(prepared.title);
+    await this.replaceBody(controls, expected.html);
+    const actualEditor = await this.snapshot(controls);
+    await writeJson(path.join(outputDirectory, 'after-editor.json'), actualEditor);
+    const validation = compareBilibiliArticle(expected, actualEditor);
+    await writeJson(path.join(outputDirectory, 'editor-validation.json'), validation);
+    if (!validation.ok) fail('FORMAT_MISMATCH', 'The native Bilibili editor changed article content or formatting.');
+    return expected;
+  }
   async writeDraft(prepared, assets, entry, onImage, outputDirectory) {
     const controls = await this.open(entry.id);
     try {
-      const before = await this.snapshot(controls);
-      await writeJson(path.join(outputDirectory, 'before-draft.json'), before);
-      const uploaded = {};
-      for (const asset of assets) {
-        let url = entry.images?.[asset.hash];
-        if (url) {
-          const loaded = await controls.scope.evaluate(url => new Promise(resolve => { const image = new Image(); const timer = setTimeout(() => resolve(false), 15_000); image.onload = () => { clearTimeout(timer); resolve(image.naturalWidth > 0); }; image.onerror = () => { clearTimeout(timer); resolve(false); }; image.src = url; }), url);
-          if (!loaded) url = null;
-        }
-        if (!url) { url = await this.upload(controls, asset); await onImage(asset.hash, url); }
-        uploaded[asset.key] = url;
-      }
-      const expected = { ...prepared, html: materializeBilibiliImages(prepared.html, uploaded) };
-      await controls.title.fill(prepared.title);
-      await this.replaceBody(controls, expected.html);
-      const actualEditor = await this.snapshot(controls);
-      await writeJson(path.join(outputDirectory, 'after-editor.json'), actualEditor);
-      const validation = compareBilibiliArticle(expected, actualEditor);
-      await writeJson(path.join(outputDirectory, 'editor-validation.json'), validation);
-      if (!validation.ok) fail('FORMAT_MISMATCH', 'The native Bilibili editor changed article content or formatting.');
+      await writeJson(path.join(outputDirectory, 'before-draft.json'), await this.snapshot(controls));
+      const expected = await this.writeEditor(controls, prepared, assets, entry, onImage, outputDirectory);
       await this.save(controls.page, entry.id);
       const actual = await this.readDraft(entry.id);
       const saved = compareBilibiliArticle(expected, actual);
@@ -405,8 +438,22 @@ export class BilibiliEditor {
       const holder = page.locator('.article-holder,.opus-module-content');
       await holder.first().waitFor({ state: 'visible', timeout: 30_000 });
       if (await holder.count() !== 1) fail('PUBLISHED_READ_UNCONFIRMED', 'The public article body is ambiguous.');
-      const owner = await page.evaluate(() => String(window.__INITIAL_STATE__?.readInfo?.author?.mid ?? window.__INITIAL_STATE__?.readInfo?.mid ?? window.__INITIAL_STATE__?.detail?.basic?.uid ?? ''));
-      if (owner !== authorMid) fail('AUTHOR_MISMATCH', 'Cannot confirm the published article author.');
+      const identity = await page.evaluate(() => {
+        const state = window.__INITIAL_STATE__;
+        const basic = state?.detail?.basic;
+        return {
+          owner: String(basic?.uid ?? state?.readInfo?.author?.mid ?? state?.readInfo?.mid ?? ''),
+          opusId: state?.detail?.id_str,
+          cvId: basic?.comment_type === 12 && basic.rid_str === basic.comment_id_str ? basic.rid_str : undefined,
+          collectionId: basic?.collection_id,
+        };
+      });
+      if (identity.owner !== authorMid) fail('AUTHOR_MISMATCH', 'Cannot confirm the published article author.');
+      const dest = new URL(url).pathname.replace(/\/$/, '');
+      const requested = new URL(target).pathname.replace(/\/$/, '');
+      if (dest.startsWith('/opus/') && identity.opusId !== dest.slice(6)) fail('PUBLISHED_READ_UNCONFIRMED', 'The public page does not identify the requested Opus.');
+      if (requested !== dest && requested !== '/read/cv' + identity.cvId) fail('PUBLISHED_READ_UNCONFIRMED', 'The published address resolved to a different article.');
+      if (dest.startsWith('/read/cv')) identity.cvId = dest.slice(8);
       const title = page.locator('h1.title,.opus-module-title');
       if (await title.count() !== 1) fail('PUBLISHED_READ_UNCONFIRMED', 'Cannot confirm the public title.');
       const images = holder.locator('img');
@@ -421,72 +468,111 @@ export class BilibiliEditor {
         })));
         return nodes.every(image => image.complete && image.naturalWidth > 0);
       });
-      return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded };
+      return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded, ...identity };
     } finally { await page.close(); }
   }
-  async inspectPublishedEditing(entry, authorMid, title) {
-    if (!publicBilibiliUrl(entry.publicUrl)) fail('PUBLISHED_READ_UNCONFIRMED', 'Inspect a verified public article URL.');
+  async openPublished(published, guard) {
+    if (!publicBilibiliUrl(published.publicUrl) || !decimalId(published.cvId)) fail('PUBLISHED_EDITOR_UNCONFIRMED', 'The public page did not establish an editable article ID.');
     const page = await this.context.newPage();
-    let editUrl;
-    const observe = value => {
-      if (!value) return;
-      let url;
-      try { url = new URL(value, entry.publicUrl); } catch { return; }
-      if (url.protocol === 'http:' && (url.hostname === 'member.bilibili.com' || url.hostname === 'www.bilibili.com')) url.protocol = 'https:';
-      const editorHost = url.origin === 'https://member.bilibili.com' || url.origin === 'https://www.bilibili.com';
-      if (!editorHost || !/^\/(?:platform\/upload\/text(?:\/[^/?#]+)?|read\/editor\/?|york\/read-editor|opus\/(?:edit|editor)(?:\/[^/?#]+)?)$/.test(url.pathname)) return;
-      const query = new URLSearchParams();
-      for (const key of ['aid', 'id', 'article_id', 'opus_id', 'dynamic_id', 'dyn_id', 'type', 'draft_id', 'mode', 'from', 'source']) {
-        const value = url.searchParams.get(key);
-        if (value && /^[0-9a-z_-]{1,35}$/i.test(value)) query.set(key, value);
+    const { cvId, opusId } = published;
+    const address = new URL('https://member.bilibili.com/platform/upload/text/new-edit');
+    address.search = new URLSearchParams({ aid: cvId, type: '3' });
+    // A published update must never fall back to the draft or create endpoints.
+    await page.route(url => {
+      return (url.origin === 'https://api.bilibili.com' || url.origin === 'https://member.bilibili.com')
+        && (url.pathname === opusCreatePath || url.pathname === opusEditPath
+          || /^\/x\/(?:dynamic\/feed\/article\/draft|article\/creative\/(?:article|draft))\//.test(url.pathname));
+    }, route => {
+      const request = route.request();
+      if (['GET', 'HEAD', 'OPTIONS'].includes(request.method())) return route.fallback();
+      if (request.method() !== 'POST' || !opusEditUrl(new URL(request.url())) || !guard.ready || guard.sent) return route.abort();
+      if (!guard.accept(request)) {
+        guard.reject?.();
+        return route.abort();
       }
-      editUrl = url.origin + url.pathname + (query.size ? '?' + query : '');
-    };
-    const block = async route => {
-      if (route.request().resourceType() === 'document') observe(route.request().url());
-      await route.abort();
-    };
+      guard.sent = true;
+      return guard.inspect ? route.abort() : route.fallback();
+    });
     try {
-      const response = await page.goto(entry.publicUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-      if (!response?.ok()) fail('PUBLISHED_READ_UNCONFIRMED', 'The public editor link cannot be inspected.');
-      const owner = await page.evaluate(() => String(window.__INITIAL_STATE__?.detail?.basic?.uid ?? window.__INITIAL_STATE__?.readInfo?.author?.mid ?? ''));
-      if (owner !== authorMid) fail('AUTHOR_MISMATCH', 'The public article belongs to another author.');
-      const rows = (await this.ownedInventory('article')).filter(item => item.title === title);
-      if (rows.length === 1) {
-        const row = rows[0];
-        observe(row.edit_url);
-        if (editUrl) {
-          let viewUrl;
-          try {
-            const view = new URL(row.view_url, entry.publicUrl);
-            if (['http:', 'https:'].includes(view.protocol) && view.hostname === 'www.bilibili.com' && !view.username && !view.password && !view.port) {
-              const candidate = 'https://www.bilibili.com' + view.pathname;
-              if (publicBilibiliUrl(candidate)) viewUrl = candidate;
-            }
-          } catch {}
-          return { managementRows: rows.length, editUrl, ...(viewUrl ? { viewUrl } : {}) };
-        }
+      const detail = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.origin === 'https://api.bilibili.com' && url.pathname === articleDetailPath
+          && url.searchParams.get('aid') === cvId && response.request().method() === 'GET';
+      }, { timeout: 25000 }).then(async response => ({
+        status: response.status(), data: response.ok() ? exactJson(await response.text()) : undefined,
+      })).catch(() => null);
+      await page.goto(address.href, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const controls = { page, ...await this.controls(page) };
+      const currentUrl = new URL(controls.scope.url());
+      const response = await detail;
+      if ([403, 412, 429].includes(response?.status)) fail('WEBSITE_ACCESS_RESTRICTED', 'Bilibili refused access to the owned editor.');
+      const data = response?.data?.data;
+      if (!controls.modern || currentUrl.origin !== address.origin || currentUrl.pathname !== '/york/read-editor'
+          || currentUrl.searchParams.get('aid') !== cvId || currentUrl.searchParams.get('type') !== '3'
+          || response?.data?.code !== 0 || String(data?.id) !== cvId || data.title !== published.title
+          || (opusId !== undefined && data.dyn_id_str !== opusId) || data.private_pub || data.only_fans) {
+        fail('PUBLISHED_EDITOR_UNCONFIRMED', 'The owned editor could not confirm the public, original article.');
       }
-      const menu = page.locator('.opus-module-author__more .opus-more__btn').filter({ visible: true });
-      const menuCount = await menu.count();
-      if (menuCount !== 1) return { managementRows: rows.length, menuCount, editCount: 0 };
-      await this.context.route('**/*', block);
-      const edit = page.getByText(/^(?:编辑|编辑稿件|编辑内容|修改稿件|编辑文章)$/, { exact: true }).filter({ visible: true });
-      await menu.hover();
-      if (!await edit.count()) await menu.click({ timeout: 5000 });
-      const editCount = await edit.count();
-      if (editCount !== 1) return { managementRows: rows.length, menuCount, editCount };
-      const href = await edit.evaluate(node => node.closest('a[href]')?.getAttribute('href'));
-      observe(href);
-      if (!editUrl) {
-        await edit.click({ timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(1000);
+      const collectionId = String(data.list?.id ?? '0');
+      if (collectionId !== String(published.collectionId ?? '0') || collectionId !== '0' && !decimalId(collectionId)) {
+        fail('PUBLISHED_EDITOR_UNCONFIRMED', 'The original article collection could not be confirmed.');
       }
-      return { managementRows: rows.length, menuCount, editCount, ...(editUrl ? { editUrl } : {}) };
-    } finally {
-      await page.close();
-      await this.context.unroute('**/*', block);
-    }
+      const originalCover = data.opus?.article?.cover?.[0]?.url ?? data.image_urls?.[0];
+      const cover = originalCover ? bilibiliImageUrl(originalCover) : null;
+      if (originalCover && !cover) fail('PUBLISHED_EDITOR_UNCONFIRMED', 'The original cover could not be verified.');
+      const prefix = describeHtml(published.html).text.slice(0, 35);
+      if (!prefix) fail('PUBLISHED_EDITOR_UNCONFIRMED', 'The original public body is unavailable.');
+      await controls.scope.waitForFunction(({ title, prefix, selector }) => {
+        const body = document.querySelector(selector);
+        const field = document.querySelector('textarea[placeholder*="标题"]');
+        return field?.value === title && body?.textContent.normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF]/gu, '').includes(prefix);
+      }, { title: data.title, prefix, selector: bodySelector }, { timeout: 20000 });
+      return { ...controls, editUrl: address.href, collectionId, cover };
+    } catch (error) { await page.close(); throw error; }
+  }
+  async inspectPublishedEditing(published) {
+    const guard = { ready: false, inspect: true };
+    const controls = await this.openPublished(published, guard);
+    try {
+      const previewTitle = '预览' + [...published.title].slice(0, 38).join('');
+      await controls.title.fill(previewTitle);
+      const button = controls.scope.getByRole('button', { name: '发布', exact: true }).filter({ visible: true });
+      const updateReady = await button.count() === 1 && await button.isEnabled();
+      let verifiedRequest = false;
+      if (updateReady) {
+        guard.accept = request => matchesPublishedUpdate(request, published, controls, previewTitle);
+        const preview = controls.page.waitForRequest(request => request.method() === 'POST' && opusEditUrl(new URL(request.url())), { timeout: 9000 })
+          .then(request => guard.accept(request)).catch(() => false);
+        guard.ready = true;
+        await button.click({ timeout: 8000 }).catch(() => {});
+        verifiedRequest = await preview;
+      }
+      return { editUrl: controls.editUrl, cvId: published.cvId, collectionId: controls.collectionId, updateReady, verifiedRequest };
+    } finally { await controls.page.close(); }
+  }
+  async updatePublished(entry, published, prepared, assets, onImage, outputDirectory, onBeforeSubmit) {
+    const guard = { ready: false, sent: false };
+    const controls = await this.openPublished(published, guard);
+    try {
+      await writeJson(path.join(outputDirectory, 'before-published.json'), await this.snapshot(controls));
+      const expected = await this.writeEditor(controls, prepared, assets, entry, onImage, outputDirectory);
+      const button = controls.scope.getByRole('button', { name: '发布', exact: true }).filter({ visible: true });
+      if (await button.count() !== 1 || !await button.isEnabled()) fail('PUBLISH_FORM_UNSUPPORTED', 'The original article has no enabled native update control.');
+      guard.accept = request => matchesPublishedUpdate(request, published, controls, expected.title);
+      const completion = controls.page.waitForResponse(response => response.request().method() === 'POST' && opusEditUrl(new URL(response.url())), { timeout: 45000 })
+        .then(async response => ({ status: response.status(), data: response.ok() ? exactJson(await response.text()) : undefined })).catch(() => null);
+      const rejected = new Promise(resolve => { guard.reject = () => resolve(null); });
+      await onBeforeSubmit(expected);
+      guard.ready = true;
+      await button.click({ timeout: 15000 }).catch(() => {});
+      const receipt = await Promise.race([completion, rejected]);
+      if (!guard.sent) fail('PUBLISH_NOT_SENT', 'The editor did not send a verified update for the original article.');
+      if ([403, 412, 429].includes(receipt?.status)) fail('WEBSITE_ACCESS_RESTRICTED', 'Bilibili refused the original article update.');
+      if (receipt?.data?.code !== 0) fail('PUBLISH_OUTCOME_UNKNOWN', 'The original article update was not acknowledged.');
+      const returnedUrl = opusPublicationUrl(receipt.data);
+      if (returnedUrl && returnedUrl !== published.publicUrl) fail('REGISTRY_CONFLICT', 'The update response identifies a different article.');
+      return expected;
+    } finally { await controls.page.close(); }
   }
   async submit(entry, prepared, onBeforeSubmit) {
     const controls = await this.open(entry.id);

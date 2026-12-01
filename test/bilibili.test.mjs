@@ -186,6 +186,8 @@ async function fixture(mode = 'draft') {
     async createDraft(prepared, persist) { state.allocations++; await persist('42'); },
     async writeDraft(prepared) { state.writes++; return prepared; }, async readDraft() { return prepared; },
     async readPublished() { return state.published; },
+    async findPublishedCandidate() { return state.published?.publicUrl; },
+    async inspectUncertainPublication() { return { matches: state.published ? [{ publicUrl: state.published.publicUrl }] : [] }; },
     async submit(entry, prepared, persist) { await persist(); state.submissions++; },
   };
   const output = await fs.mkdtemp(path.join(os.tmpdir(), 'bilibili-flow-test-'));
@@ -283,4 +285,101 @@ test('uncertain allocation and submit outcomes never create or submit twice', as
 test('verify never allocates, writes, submits or persists state', async () => {
   const f = await fixture('verify'); await synchronizeBilibili(f.inputs);
   assert.equal(f.state.allocations + f.state.writes + f.state.submissions, 0); assert.equal(f.saved.length, 0);
+});
+
+test('an existing article keeps one public ID and a newer deployment waits for the pending edit', async () => {
+  const f = await fixture('apply');
+  const { inputs, state, prepared } = f;
+  const url = 'https://www.bilibili.com/opus/4200';
+  const entry = inputs.registry.articles.intro = {
+    id: '42', stage: 'published', publicUrl: url, sourceUrl: 'https://blog.example/blog/intro',
+    sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(prepared), renderedLinks: {},
+  };
+  const original = { ...prepared, publicUrl: url };
+  state.published = original;
+  const post = inputs.articles.get('intro');
+  post.body += '\n\n第一轮改稿。';
+  post.sourceHash = 'c'.repeat(64);
+  let submitted;
+  inputs.editor.updatePublished = async (owned, publicCopy, replacement, assets, onImage, directory, beforeSubmit) => {
+    assert.equal(owned.id, '42');
+    assert.equal(owned.publicUrl, url);
+    assert.equal(publicCopy, state.published);
+    await beforeSubmit(replacement);
+    assert.equal(owned.stage, 'submitting');
+    assert.equal(owned.pending.html, replacement.html);
+    state.submissions++;
+    submitted = { ...replacement, publicUrl: url };
+    return replacement;
+  };
+  await synchronizeBilibili(inputs);
+  assert.equal(entry.stage, 'review_pending');
+  assert.equal(state.submissions, 1);
+  post.body += '\n\n第二轮改稿。';
+  post.sourceHash = 'd'.repeat(64);
+  inputs.report.articles = [];
+  await synchronizeBilibili(inputs);
+  assert.equal(state.submissions, 1);
+  assert.equal(inputs.report.articles[0].status, 'review_pending');
+  state.published = submitted;
+  inputs.report.articles = [];
+  await synchronizeBilibili(inputs);
+  assert.equal(state.submissions, 2);
+  assert.match(entry.pending.html, /第二轮改稿/);
+  state.published = submitted;
+  inputs.report.articles = [];
+  await synchronizeBilibili(inputs);
+  assert.equal(entry.stage, 'published');
+  assert.equal(entry.pending, undefined);
+  assert.equal(entry.publicUrl, url);
+  assert.equal(state.allocations + state.writes, 0);
+  assert.equal(state.submissions, 2);
+});
+
+test('the first review check that confirms a new chapter backfills its published neighbor', async () => {
+  const f = await fixture('apply');
+  const { inputs, state, prepared } = f;
+  const oldUrl = 'https://www.bilibili.com/opus/4200', newUrl = 'https://www.bilibili.com/opus/4300';
+  const neighbor = article('neighbor');
+  neighbor.data.title = '后续章节'; neighbor.data.seriesOrder = 1;
+  inputs.config.articles.neighbor = { enabled: true, published: false };
+  inputs.articles.set(neighbor.slug, neighbor);
+  const newPost = renderBilibiliArticle(neighbor, inputs.config, inputs.articles);
+  inputs.items.push({ prepared: newPost, assets: [] });
+  inputs.all = true;
+  inputs.registry.articles.intro = {
+    id: '42', stage: 'published', publicUrl: oldUrl, sourceUrl: 'https://blog.example/blog/intro',
+    sourceHash: prepared.sourceHash, renderHash: bilibiliContentHash(prepared), renderedLinks: {},
+  };
+  inputs.registry.articles.neighbor = {
+    id: '43', stage: 'review_pending', sourceUrl: 'https://blog.example/blog/neighbor',
+    sourceHash: newPost.sourceHash, renderHash: bilibiliContentHash(newPost), renderedLinks: {},
+    pending: { title: newPost.title, html: newPost.html },
+  };
+  let newPublication = null;
+  let olderPublication = { ...prepared, publicUrl: oldUrl };
+  inputs.editor.findPublishedCandidate = async () => newPublication?.publicUrl;
+  inputs.editor.readPublished = async entry => entry.id === '42' ? olderPublication : newPublication;
+  const updated = [];
+  inputs.editor.updatePublished = async (entry, published, expected, assets, onImage, directory, beforeSubmit) => {
+    await beforeSubmit(expected);
+    updated.push(entry.id);
+    if (entry.id === '42') {
+      assert.match(expected.html, /下一篇[^<]+/);
+      assert.match(expected.html, /opus\/4300/);
+      olderPublication = { ...expected, publicUrl: oldUrl };
+    } else {
+      // An immediately adjacent previously published chapter is also checked.
+      newPublication = { ...expected, publicUrl: newUrl };
+    }
+    return expected;
+  };
+  await synchronizeBilibili(inputs);
+  assert.deepEqual(updated, []);
+  newPublication = { ...newPost, publicUrl: newUrl };
+  await synchronizeBilibili(inputs);
+  assert.deepEqual(updated, ['43', '42']);
+  assert.equal(inputs.registry.articles.intro.renderedLinks.neighbor, newUrl);
+  assert.equal(inputs.registry.articles.intro.publicUrl, oldUrl);
+  assert.equal(state.allocations + state.writes + state.submissions, 0);
 });
