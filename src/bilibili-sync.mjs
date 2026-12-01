@@ -145,7 +145,7 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
       if (readOnly) {
         if (!entry) { report.articles.push({ slug, status: 'new_article' }); continue; }
         const actual = published ?? (!entry.publicUrl && await editor.readDraft(entry.id));
-        const validation = actual && expected ? compareBilibiliArticle(expected, actual) : { ok: false, checks: { uploadedImages: false } };
+        const validation = publicValidation ?? (actual && expected ? compareBilibiliArticle(expected, actual) : { ok: false, checks: { uploadedImages: false } });
         await writeJson(path.join(directory, 'verification.json'), validation);
         if (mode === 'inspect' && expected && !entry.publicUrl && entry.stage === 'draft') {
           const publicationForm = await editor.inspectPublication(entry.id, expected);
@@ -153,7 +153,8 @@ export async function synchronizeBilibili({ config, registry, store, articles, i
           report.articles.push({ slug, id: entry.id, status, validation, publicationForm });
           continue;
         }
-        report.articles.push({ slug, id: entry.id, status: validation.ok ? 'draft_current' : 'different', validation });
+        const editing = mode === 'inspect' && published ? await editor.inspectPublishedEditing(published) : undefined;
+        report.articles.push({ slug, id: entry.id, status: validation.ok ? 'draft_current' : 'different', validation, ...(editing && { editing }) });
         continue;
       }
 

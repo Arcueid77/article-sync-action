@@ -428,7 +428,10 @@ export class BilibiliEditor {
     // Without an explicit website URL, retain pending state instead of guessing.
     const target = entry.publicUrl ?? this.publicFor?.(entry.id);
     if (!target) return null;
-    const page = await this.context.newPage();
+    // Only a page and images visible without the author session can finish review.
+    this.publicContext ??= this.context.browser().newContext({ locale: 'zh-CN', serviceWorkers: 'block' });
+    const context = await this.publicContext;
+    const page = await context.newPage();
     try {
       const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 });
       if (response?.status() === 404) return null;
@@ -459,7 +462,7 @@ export class BilibiliEditor {
       const images = holder.locator('img');
       await images.evaluateAll(nodes => { for (const image of nodes) if (image.loading === 'lazy') image.loading = 'eager'; });
       for (const image of await images.all()) await image.scrollIntoViewIfNeeded({ timeout: 3500 }).catch(() => {});
-      const imagesLoaded = await images.evaluateAll(async nodes => {
+      let imagesLoaded = await images.evaluateAll(async nodes => {
         await Promise.all(nodes.filter(image => !image.complete).map(image => new Promise(resolve => {
           const done = () => { clearTimeout(timer); resolve(); };
           const timer = setTimeout(done, 20000);
@@ -468,6 +471,20 @@ export class BilibiliEditor {
         })));
         return nodes.every(image => image.complete && image.naturalWidth > 0);
       });
+      if (!imagesLoaded) {
+        // A display resize can fail independently of the public CDN original.
+        const urls = await images.evaluateAll(nodes => nodes
+          .filter(image => !image.complete || !image.naturalWidth).map(image => image.getAttribute('src')));
+        imagesLoaded = (await Promise.all(urls.map(async src => {
+          const address = bilibiliImageUrl(src);
+          if (!address) return false;
+          try {
+            const response = await context.request.get(address, { timeout: 12000, maxRedirects: 0 });
+            try { return response.ok() && /^image\//i.test(response.headers()['content-type'] ?? '') && (await response.body()).length > 0; }
+            finally { await response.dispose(); }
+          } catch { return false; }
+        }))).every(Boolean);
+      }
       return { title: (await title.innerText()).trim(), html: await holder.innerHTML(), publicUrl: url, imagesLoaded, ...identity };
     } finally { await page.close(); }
   }
