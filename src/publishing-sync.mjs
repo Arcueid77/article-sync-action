@@ -17,13 +17,32 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
     try {
       const binding = Object.hasOwn(config.mappings, slug) ? config.mappings[slug] : undefined;
       if (binding?.id && row?.id && row.id !== binding.id) fail('REGISTRY_CONFLICT', 'The configured article disagrees with the stored ID.');
-      if (row?.stage === 'allocating') fail('CREATE_OUTCOME_UNKNOWN', 'The previous create needs a confirmed ID before retrying.');
       if (!row && binding?.id) row = {
         id: binding.id, stage: binding.publicUrl ? 'published' : 'draft', sourceUrl: publicSourceUrl(config, slug),
         ...(binding.publicUrl && { publicUrl: binding.publicUrl }),
         ...(binding.editorUrl && { editorUrl: editorAddress(config.platform, binding.editorUrl) }),
       };
       const prepared = preparePilotArticle(articles.get(slug), config, articles, registry);
+      if (row?.stage === 'allocating') {
+        if (mode !== 'verify' || config.platform !== 'csdn' || row.sourceHash !== prepared.sourceHash) {
+          fail('CREATE_OUTCOME_UNKNOWN', 'The previous create needs a confirmed ID before retrying.');
+        }
+        const candidates = (await getOwned()).filter(item => item.title === prepared.title || item.canonical === prepared.sourceUrl);
+        if (!candidates.length) {
+          report.push({ slug, status: 'allocation_not_found' });
+          continue;
+        }
+        if (candidates.length !== 1 || !candidates[0].draft || !candidates[0].editorUrl) {
+          report.push({ slug, status: 'allocation_unconfirmed', candidates: candidates.length });
+          continue;
+        }
+        const candidate = candidates[0];
+        const current = await publisher.read(candidate);
+        const exact = samePilotBody(prepared, current);
+        const matchesSource = current.markdown?.includes(prepared.sourceUrl) ?? false;
+        report.push({ slug, status: exact ? 'draft_current' : 'allocation_unconfirmed', id: candidate.id, editorUrl: candidate.editorUrl, matchesSource });
+        continue;
+      }
       if (!row) {
         const candidates = (await getOwned()).filter(item => item.title === prepared.title || item.canonical === prepared.sourceUrl);
         if (candidates.length) fail('UNMAPPED_EXISTING_ARTICLE', 'A matching platform article or draft needs an explicit source mapping.');

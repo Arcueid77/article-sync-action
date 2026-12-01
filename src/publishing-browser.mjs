@@ -126,7 +126,7 @@ export class CreatorPublisher {
             }
             const editorUrl = Number(article.editorType) === 1 ? this.ui.composer + '?articleId=' + id : undefined;
             const publicUrl = filter === 'all_v3' ? publishedAddress(this.config, article.url ?? article.articleUrl) : undefined;
-            rows.set(id, { ...rows.get(id), id, title: article.title, ...(editorUrl && { editorUrl }), ...(publicUrl && { publicUrl }) });
+            rows.set(id, { ...rows.get(id), id, title: article.title, ...(filter === 'draft' && { draft: true }), ...(editorUrl && { editorUrl }), ...(publicUrl && { publicUrl }) });
           }
           if (seen.size === total) break;
           const next = page.locator('button.btn-next').filter({ visible: true });
@@ -218,10 +218,27 @@ export class CreatorPublisher {
     const address = editorAddress(this.config.platform, entry.editorUrl);
     if (!address) fail('EDITOR_BINDING_REQUIRED', 'The native draft/edit address must be recorded first.');
     return this.withPage(async page => {
+      const csdn = this.config.platform === 'csdn';
+      const remote = csdn ? page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return response.request().method() === 'GET'
+          && url.origin === 'https://bizapi.csdn.net'
+          && url.pathname === '/blog-console-api/v3/editor/getArticle'
+          && url.searchParams.get('id') === entry.id;
+      }, { timeout: 16000 }).catch(() => null) : null;
       await this.go(page, address);
       if (editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
-      const { title, editor } = await this.controls(page);
       if (this.editorId(address) !== entry.id) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator editor ID did not match.');
+      if (csdn) {
+        const response = await remote;
+        const result = response?.ok() ? await response.json().catch(() => null) : null;
+        const saved = result?.data;
+        if (result?.code !== 200 || String(saved?.article_id) !== entry.id || !saved?.title || typeof saved.markdowncontent !== 'string') {
+          fail('EDITOR_READ_UNCONFIRMED', 'CSDN did not confirm the stored Markdown under this editor ID.');
+        }
+        return { id: entry.id, title: saved.title, markdown: saved.markdowncontent, editorUrl: address, publicUrl: entry.publicUrl };
+      }
+      const { title, editor } = await this.controls(page);
       if (!await title.inputValue()) fail('EDITOR_UNCONFIRMED', 'The server draft has not loaded its title.');
       return { id: entry.id, title: await title.inputValue(), markdown: await this.value(editor), editorUrl: address, publicUrl: entry.publicUrl };
     });
@@ -232,7 +249,7 @@ export class CreatorPublisher {
       const address = entry?.editorUrl ?? this.ui.composer;
       await this.go(page, address);
       if (entry?.editorUrl && editorAddress(this.config.platform, page.url()) !== address) fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The creator redirected to a different draft.');
-      const { title, editor } = await this.controls(page);
+      let { title, editor } = await this.controls(page);
       const storedTitle = await title.inputValue();
       if (current && (current.title !== storedTitle || canonicalMarkdown(current.markdown) !== canonicalMarkdown(await this.value(editor)))) {
         fail('ARTICLE_IDENTITY_UNCONFIRMED', 'The native editor changed after the verification read.');
@@ -252,12 +269,35 @@ export class CreatorPublisher {
       }
       await page.bringToFront();
       await this.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+      const csdn = this.config.platform === 'csdn';
+      if (csdn && !entry?.id) {
+        // Use the site's Markdown import control for new drafts rather than
+        // running the editor's rich clipboard transformation.
+        const file = page.locator('input#import-markdown-file-input[type="file"][accept=".md"]');
+        if (await file.count() !== 1) fail('EDITOR_UNCONFIRMED', 'CSDN did not expose the native Markdown import.');
+        await file.setInputFiles({ name: prepared.slug + '.md', mimeType: 'text/markdown', buffer: Buffer.from(prepared.markdown, 'utf8') });
+        await page.waitForFunction(() => document.querySelector('#import-markdown-file-input')?.value === '', null, { timeout: 12000 })
+          .catch(() => fail('EDITOR_IMPORT_UNCONFIRMED', 'The CSDN Markdown import did not finish.'));
+        ({ title, editor } = await this.controls(page));
+      }
       await title.fill(prepared.title);
       await editor.click({ timeout: 7000 });
-      await page.evaluate(body => navigator.clipboard.writeText(body), prepared.markdown);
-      await page.keyboard.press('Control+a');
-      await page.keyboard.press('Control+v');
-      if (await title.inputValue() !== prepared.title || canonicalMarkdown(await this.value(editor)) !== canonicalMarkdown(prepared.markdown)) {
+      if (!csdn || entry?.id) {
+        await page.evaluate(body => navigator.clipboard.writeText(body), prepared.markdown);
+        await page.keyboard.press('Control+a');
+        await page.keyboard.press('Control+v');
+      }
+      if (await title.inputValue() !== prepared.title) fail('EDITOR_TITLE_MISMATCH', 'The native editor changed the intended title.');
+      let markdown;
+      if (csdn) {
+        await page.evaluate(() => navigator.clipboard.writeText('__article_sync_copy_probe__'));
+        await page.keyboard.press('Control+a');
+        await page.keyboard.press('Control+c');
+        markdown = await page.evaluate(() => navigator.clipboard.readText());
+        await page.keyboard.press('ArrowRight');
+        if (markdown === '__article_sync_copy_probe__') fail('EDITOR_COPY_UNCONFIRMED', 'CSDN did not return its native Markdown selection.');
+      } else markdown = await this.value(editor);
+      if (canonicalMarkdown(markdown) !== canonicalMarkdown(prepared.markdown)) {
         fail('EDITOR_FORMAT_MISMATCH', 'The native editor did not preserve the intended Markdown.');
       }
 

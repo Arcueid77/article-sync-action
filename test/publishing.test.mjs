@@ -171,3 +171,23 @@ test('a new draft editor that never becomes ready releases only the unused reser
   assert.deepEqual(checkpoints, [['first'], []]);
   assert.equal(report[0].code, 'EDITOR_UNCONFIRMED');
 });
+
+test('CSDN verify can identify an exact stored draft after an unconfirmed create without writing anything', async () => {
+  const config = setup('csdn');
+  const articles = plans();
+  const registry = emptyPilotRegistry(config);
+  const prepared = preparePilotArticle(articles.get('first'), config, articles, registry);
+  registry.articles.first = { id: null, stage: 'allocating', sourceUrl: prepared.sourceUrl, sourceHash: prepared.sourceHash };
+  const editorUrl = 'https://editor.csdn.net/md/?articleId=42';
+  const report = [];
+  const publisher = {
+    async assertAuthor() {},
+    async inventory() { return [{ id: '42', title: prepared.title, editorUrl, draft: true }]; },
+    async read() { return { id: '42', title: prepared.title, markdown: prepared.markdown, editorUrl }; },
+    async write() { assert.fail('Verify must never write to CSDN'); },
+  };
+  const store = { async save() { assert.fail('Verify must not modify draft state'); } };
+  await synchronizePilot({ config, articles, slugs: ['first'], registry, store, publisher, mode: 'verify', report, sourceCommit: 'e'.repeat(40) });
+  assert.deepEqual(report, [{ slug: 'first', status: 'draft_current', id: '42', editorUrl, matchesSource: true }]);
+  assert.equal(registry.articles.first.stage, 'allocating');
+});

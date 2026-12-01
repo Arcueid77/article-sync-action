@@ -37,6 +37,12 @@ for (const platform of ['csdn', 'juejin']) {
           json: { code: 200, data: { page: 1, size: 20, total: 0, list: [] } },
         });
       }
+      if (url.hostname === 'bizapi.csdn.net' && url.pathname === '/blog-console-api/v3/editor/getArticle') {
+        return route.fulfill({
+          headers: { 'Access-Control-Allow-Origin': 'https://editor.csdn.net' },
+          json: { code: 200, data: { article_id: id, title: saved.title, markdowncontent: saved.markdown } },
+        });
+      }
       if (url.pathname === '/mp_blog/manage/article' || url.pathname.startsWith('/creator/content/article')) {
         return route.fulfill({ contentType: 'text/html; charset=UTF-8', body:
           '<header><a href="/user/' + author + '">我的主页</a></header><main><input placeholder="请输入标题关键词"><button>全部</button><ul><li class="nav-item" id="drafts">草稿箱（0）</li></ul><p>暂无文章</p></main>' +
@@ -54,11 +60,13 @@ for (const platform of ['csdn', 'juejin']) {
         '<!doctype html><meta charset="utf-8"><style>pre{min-height:100px}</style>' +
         (isCsdn ? '<div class="article-bar__title-display">输入标题</div>' : '') +
         '<input class="' + titleClass + '"' + (isCsdn ? ' hidden' : '') + '><pre class="' + editorClass + '" contenteditable="true"></pre>' +
+        (isCsdn ? '<input id="import-markdown-file-input" accept=".md" type="file" hidden>' : '') +
         '<button id="save" data-title="保存草稿">保存草稿</button><button id="open">' + (isCsdn ? '发布文章' : '更新') + '</button>' +
         '<section id="dialog" role="dialog" hidden><button id="submit">' + (isCsdn ? '确认发布' : '更新') + '</button></section><p id="status"></p>' +
         '<script>const title=document.querySelector("input"), editor=document.querySelector("pre"), status=document.getElementById("status"), dialog=document.getElementById("dialog");' +
         'title.value=' + JSON.stringify(state.title) + '; editor.innerText=' + JSON.stringify(state.markdown) + ';' +
         (isCsdn ? 'const display=document.querySelector(".article-bar__title-display");display.onclick=()=>{display.hidden=true;title.hidden=false;title.focus()};title.onblur=()=>{title.hidden=true;display.hidden=false};' : '') +
+        (isCsdn ? 'const file=document.getElementById("import-markdown-file-input");file.onchange=async()=>{editor.innerText=await file.files[0].text();title.value=file.files[0].name;file.value="";};if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id="+new URLSearchParams(location.search).get("articleId"));' : '') +
         'function data(){return {title:title.value, markdown:editor.innerText}}' +
         'async function persist(){await fetch("/fixture/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data())}); history.replaceState({}, "", ' + JSON.stringify(hostDraftPath) + ');status.innerText="保存成功";}' +
         'document.getElementById("save").onclick=persist;' + (isCsdn ? '' : 'editor.addEventListener("input",persist);') +
@@ -70,7 +78,7 @@ for (const platform of ['csdn', 'juejin']) {
     assert.equal(await publisher.assertAuthor(), author);
     assert.equal(await new CreatorPublisher({ ...config, author: undefined }, context).assertAuthor(), author);
     assert.deepEqual(await publisher.inventory(), []);
-    const article = { title: 'Fixture 原稿', markdown: '## 正文\n\n内容' };
+    const article = { slug: 'fixture', title: 'Fixture 原稿', markdown: '## 正文\n\n内容' };
     let persisted;
     const receipt = await publisher.write(article, undefined, { publish: false, onAllocated: async value => { persisted = value; } });
     assert.equal(receipt.editorUrl, draftUrl);
