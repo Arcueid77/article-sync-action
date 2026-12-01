@@ -9,7 +9,7 @@ const definitions = {
     lists: ['https://mp.csdn.net/mp_blog/manage/article'],
     title: 'input.article-bar__title--input',
     editor: '.editor__inner',
-    action: /^(发布文章|更新文章)$/,
+    action: /^(发布文章|更新文章|发布)$/,
     confirm: /^(发布|发布文章|确认发布|立即发布)$/,
   },
   juejin: {
@@ -320,12 +320,34 @@ export class CreatorPublisher {
   }
 
   async publishCsdn(page, prepared, entry) {
-    const trigger = page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
-    const dialog = page.getByRole('dialog', { name: 'Insert publishArticle' });
+    const toolbar = page.locator('button.btn-publish').filter({ visible: true });
+    const trigger = await toolbar.count() === 1
+      ? toolbar : page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
+    const dialog = page.locator('[role="dialog"]:has(.publish-article-modal__body), [role="dialog"][aria-label="Insert publishArticle"]').filter({ visible: true });
+    let phase = 'title';
     try {
+      await page.waitForFunction(({ selector, expected }) => document.querySelector(selector)?.value === expected,
+        { selector: this.ui.title, expected: prepared.title }, { timeout: 14000 });
+      phase = 'toolbar';
       await trigger.click({ timeout: 15000 });
-      await dialog.waitFor({ state: 'visible', timeout: 25000 });
+      phase = 'dialog';
+      await dialog.waitFor({ state: 'visible', timeout: 35000 });
     } catch {
+      const controls = await page.evaluate(() => {
+        const visible = element => element.getClientRects().length > 0;
+        const has = selector => [...document.querySelectorAll(selector)].some(visible);
+        const login = has('iframe[src*="passport.csdn.net"], .login-mark');
+        const notices = [...document.querySelectorAll('[role="alert"], .notice__text, .notice, .el-message')].filter(visible)
+          .map(element => element.textContent).join(' ');
+        return {
+          toolbar: has('button.btn-publish'), formBody: has('.publish-article-modal__body'),
+          dialogs: [...document.querySelectorAll('[role="dialog"]')].filter(visible).length,
+          login, titleNotice: /标题长度/.test(notices),
+          securityNotice: /安全口令|密钥|安全验证|验证码|实名认证/.test(notices),
+        };
+      }).catch(() => null);
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls }));
+      if (controls?.login || controls?.securityNotice) fail('USER_ACTION_REQUIRED', 'CSDN requires an account or security check before publication.');
       fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not show its publication form.');
     }
     if (await dialog.getByText(/我已阅读|同意.*协议|安全验证|验证码|实名认证/).filter({ visible: true }).count()) {
@@ -333,6 +355,7 @@ export class CreatorPublisher {
     }
     const audience = dialog.locator('input[type="radio"][value="public"]');
     if (await audience.count() !== 1 || !await audience.isChecked()) {
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase: 'audience' }));
       fail('PUBLISH_FORM_UNCONFIRMED', 'The CSDN article is not set to public.');
     }
     const backup = dialog.locator('.gitcode-box input[type="checkbox"]');
@@ -349,7 +372,7 @@ export class CreatorPublisher {
       const candidates = [...new Set([...(prepared.tags ?? []), '人工智能'])];
       for (const tag of candidates) {
         await search.fill(tag, { timeout: 5000 });
-        const options = picker.locator('.el-autocomplete-suggestion__list li');
+        const options = picker.locator('.el-autocomplete-suggestion__list li, .mark_add_tag_right .mark-option');
         const exact = options.filter({ hasText: new RegExp('^\\s*' + tag.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&') + '\\s*$', 'i') });
         if (await exact.first().waitFor({ state: 'visible', timeout: 2400 }).then(() => true, () => false)) {
           await exact.first().click({ timeout: 5000 });
@@ -357,10 +380,16 @@ export class CreatorPublisher {
         }
       }
       if (await picker.isVisible()) await picker.getByRole('button', { name: '关闭' }).click({ timeout: 5000 });
-      if (!await selectedTags.count()) fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not accept a publication tag.');
+      if (!await selectedTags.count()) {
+        console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase: 'tag-picker' }));
+        fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not accept a publication tag.');
+      }
     }
     const submit = dialog.getByRole('button', { name: this.ui.confirm }).filter({ visible: true });
-    if (await submit.count() !== 1 || !await submit.isEnabled()) fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not offer one enabled publish button.');
+    if (await submit.count() !== 1 || !await submit.isEnabled()) {
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase: 'submit' }));
+      fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not offer one enabled publish button.');
+    }
 
     let sent;
     let rejected = false;
