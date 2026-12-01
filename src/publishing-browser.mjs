@@ -76,33 +76,89 @@ export class CreatorPublisher {
     });
   }
 
+  async csdnInventory() {
+    return this.withPage(async page => {
+      const rows = new Map();
+      const request = (filter, action) => {
+        // Consume the request issued by the signed-in creator portal. The
+        // browser retains the site's request headers and authentication.
+        const pending = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return response.request().method() === 'GET'
+            && url.origin === 'https://bizapi.csdn.net'
+            && url.pathname === '/blog/phoenix/console/v1/article/list'
+            && (url.searchParams.get('status') ?? 'all_v3') === filter;
+        }, { timeout: 15000 }).catch(() => null);
+        return action().then(async () => {
+          const response = await pending;
+          if (!response?.ok()) fail('INVENTORY_REQUEST_UNCONFIRMED', 'CSDN did not return a signed-in list response.');
+          const data = await response.json().catch(() => null);
+          if (data?.code !== 200 || !Array.isArray(data.data?.list)) {
+            fail('INVENTORY_RESPONSE_UNCONFIRMED', 'CSDN did not return an owned article list.');
+          }
+          return data.data;
+        });
+      };
+      const start = await request('all_v3', () => this.go(page, this.ui.lists[0]));
+      await this.authorOn(page);
+      for (const filter of ['all_v3', 'draft']) {
+        const tab = page.locator('li.nav-item').filter({ hasText: /草稿箱/ }).filter({ visible: true });
+        if (filter === 'draft' && await tab.count() !== 1) fail('INVENTORY_DRAFT_CONTROL_UNCONFIRMED', 'CSDN did not expose a unique drafts tab.');
+        let data = filter === 'all_v3' ? start : await request(filter, () => tab.click({ timeout: 8000 }));
+        const seen = new Set();
+        const total = Number(data.total);
+        for (let index = 1; index <= 80; index++) {
+          const pageSize = Number(data.size);
+          if (Number(data.page) !== index || !Number.isSafeInteger(total) || total < 0 || Number(data.total) !== total
+              || !Number.isSafeInteger(pageSize) || pageSize < 1
+              || data.list.length !== Math.min(pageSize, Math.max(0, total - seen.size))) {
+            fail('INVENTORY_PAGING_UNCONFIRMED', 'CSDN did not confirm the complete owned list.');
+          }
+          for (const article of data.list) {
+            const id = String(article?.articleId ?? '');
+            if (!/^[1-9]\d{0,30}$/.test(id) || (typeof article.articleId === 'number' && !Number.isSafeInteger(article.articleId))
+                || typeof article.title !== 'string' || !article.title.trim() || seen.has(id)) {
+              fail('INVENTORY_ARTICLE_UNCONFIRMED', 'The CSDN list contains a missing or repeated article identity.');
+            }
+            seen.add(id);
+            if (rows.has(id) && rows.get(id).title !== article.title) {
+              fail('INVENTORY_ARTICLE_UNCONFIRMED', 'CSDN returned conflicting titles for the same article.');
+            }
+            const editorUrl = Number(article.editorType) === 1 ? this.ui.composer + '?articleId=' + id : undefined;
+            const publicUrl = filter === 'all_v3' ? publishedAddress(this.config, article.url ?? article.articleUrl) : undefined;
+            rows.set(id, { ...rows.get(id), id, title: article.title, ...(editorUrl && { editorUrl }), ...(publicUrl && { publicUrl }) });
+          }
+          if (seen.size === total) break;
+          const next = page.locator('button.btn-next').filter({ visible: true });
+          if (index === 80 || await next.count() !== 1 || !await next.isEnabled()) {
+            fail('INVENTORY_PAGING_UNCONFIRMED', 'The CSDN list could not be paged to completion.');
+          }
+          data = await request(filter, () => next.click({ timeout: 8000 }));
+        }
+      }
+      return [...rows.values()];
+    });
+  }
+
   async inventory() {
+    if (this.config.platform === 'csdn') return this.csdnInventory();
     const items = new Map();
     for (const url of this.ui.lists) {
       await this.withPage(async page => {
         await this.go(page, url);
         await this.authorOn(page);
-        let tabs = [null];
-        if (this.config.platform === 'csdn') {
-          const all = page.getByText('全部', { exact: true }).filter({ visible: true });
-          const drafts = page.getByText(/^(草稿箱|草稿)(?:[（(]\d+[）)])?$/, { exact: true }).filter({ visible: true });
-          if (await all.count() !== 1 || await drafts.count() !== 1) fail('INVENTORY_UNCONFIRMED', 'CSDN has not exposed both owned lists.');
-          tabs = [all, drafts];
-        }
-        for (const tab of tabs) {
-          if (tab) await tab.click({ timeout: 8000 });
-          const urls = new Set();
-          for (let n = 0; n < 80; n++) {
-            const list = page.locator('main, [role="main"], .article-list, .article-manage, .manage-content').filter({ visible: true }).first();
-            await list.waitFor({ state: 'visible', timeout: 8000 }).catch(() => fail('INVENTORY_UNCONFIRMED', 'The owned article list is not visible.'));
-            const rows = await list.locator('a[href]').evaluateAll(nodes => nodes.map(a => ({ url: a.href, title: a.innerText.trim() })).filter(row => row.title));
-            const articles = rows.flatMap(row => {
-              const publicUrl = publishedAddress(this.config, row.url);
-              const editorUrl = editorAddress(this.config.platform, row.url);
-              if (!publicUrl && !editorUrl) return [];
-              const id = editorUrl ? this.editorId(editorUrl) : this.publicId(publicUrl);
-              return [{ id, title: row.title, ...(publicUrl && { publicUrl }), ...(editorUrl && { editorUrl }) }];
-            });
+        const urls = new Set();
+        for (let n = 0; n < 80; n++) {
+          const list = page.locator('main, [role="main"], .article-list, .article-manage, .manage-content').filter({ visible: true }).first();
+          await list.waitFor({ state: 'visible', timeout: 8000 }).catch(() => fail('INVENTORY_UNCONFIRMED', 'The owned article list is not visible.'));
+          const rows = await list.locator('a[href]').evaluateAll(nodes => nodes.map(a => ({ url: a.href, title: a.innerText.trim() })).filter(row => row.title));
+          const articles = rows.flatMap(row => {
+            const publicUrl = publishedAddress(this.config, row.url);
+            const editorUrl = editorAddress(this.config.platform, row.url);
+            if (!publicUrl && !editorUrl) return [];
+            const id = editorUrl ? this.editorId(editorUrl) : this.publicId(publicUrl);
+            return [{ id, title: row.title, ...(publicUrl && { publicUrl }), ...(editorUrl && { editorUrl }) }];
+          });
             const next = page.locator('button.btn-next, button[aria-label="下一页"], [title="下一页"]').filter({ visible: true });
             const empty = list.getByText(/^(暂无数据|暂无文章|暂无草稿|暂无内容|还没有文章|还没有草稿)$/).filter({ visible: true });
             if (!articles.length && !await empty.count()) fail('INVENTORY_UNCONFIRMED', 'An owned list has neither verified rows nor an empty result.');
@@ -122,7 +178,6 @@ export class CreatorPublisher {
               .find(el => el.getClientRects().length)?.innerText !== text, before, { timeout: 8000 })
               .catch(() => fail('INVENTORY_UNCONFIRMED', 'The next owned page did not load.'));
           }
-        }
       });
     }
     return [...items.values()];

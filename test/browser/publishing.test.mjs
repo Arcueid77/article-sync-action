@@ -31,9 +31,16 @@ for (const platform of ['csdn', 'juejin']) {
         saved = request.postDataJSON();
         return route.fulfill({ json: { saved: true } });
       }
+      if (url.hostname === 'bizapi.csdn.net' && url.pathname === '/blog/phoenix/console/v1/article/list') {
+        return route.fulfill({
+          headers: { 'Access-Control-Allow-Origin': 'https://mp.csdn.net' },
+          json: { code: 200, data: { page: 1, size: 20, total: 0, list: [] } },
+        });
+      }
       if (url.pathname === '/mp_blog/manage/article' || url.pathname.startsWith('/creator/content/article')) {
         return route.fulfill({ contentType: 'text/html; charset=UTF-8', body:
-          '<header><a href="/user/' + author + '">我的主页</a></header><main><input placeholder="请输入标题关键词"><button>全部</button><button>草稿箱</button><p>暂无文章</p></main>',
+          '<header><a href="/user/' + author + '">我的主页</a></header><main><input placeholder="请输入标题关键词"><button>全部</button><ul><li class="nav-item" id="drafts">草稿箱（0）</li></ul><p>暂无文章</p></main>' +
+            (isCsdn ? '<script>const read=kind=>fetch("https://bizapi.csdn.net/blog/phoenix/console/v1/article/list?status="+kind);read("all_v3");document.getElementById("drafts").onclick=()=>read("draft");</script>' : ''),
         });
       }
       if (!(url.pathname.startsWith('/md/') || url.pathname.startsWith('/editor/drafts/'))) return route.abort();
