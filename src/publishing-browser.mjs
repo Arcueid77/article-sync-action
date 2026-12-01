@@ -325,6 +325,45 @@ export class CreatorPublisher {
     const trigger = await toolbar.count() === 1
       ? toolbar : page.getByRole('button', { name: this.ui.action }).filter({ visible: true });
     const dialog = page.locator('[role="dialog"]:has(.publish-article-modal__body), [role="dialog"][aria-label="Insert publishArticle"]').filter({ visible: true });
+    // CSDN's Vue error handler consumes component failures before Playwright's
+    // pageerror event. Record only modal lifecycle and sanitized error types.
+    const editorTrace = await page.evaluateHandle(() => {
+      const root = document.querySelector('.app')?.__vue__?.$root;
+      const trace = { vueRoot: Boolean(root), modalTransitions: [], vueErrors: [], formMounted: false, notice: false };
+      const store = root?.$store;
+      store?.subscribe?.(({ type }, state) => {
+        if (trace.modalTransitions.length >= 12 || !['modal/setStack', 'modal/setHidden'].includes(type)) return;
+        trace.modalTransitions.push({
+          publish: state.modal?.stack?.[0]?.type === 'publishArticle',
+          open: Boolean(state.modal?.stack?.length),
+          hidden: Boolean(state.modal?.hidden),
+        });
+      });
+      const config = root?.constructor?.config;
+      if (config) {
+        const original = config.errorHandler;
+        config.errorHandler = function (error, component, phase) {
+          if (trace.vueErrors.length < 8) {
+            const property = String(error?.message ?? '').match(/Cannot read properties of (?:undefined|null) \(reading '([a-z0-9_$]{1,30})'\)/i)?.[1];
+            const kind = ['TypeError', 'ReferenceError', 'SyntaxError', 'Error'].includes(error?.name) ? error.name : 'other';
+            trace.vueErrors.push({
+              kind, property,
+              phase: /^[a-z ]{1,26}$/i.test(phase ?? '') ? phase : undefined,
+              publishComponent: Boolean(component?.$el?.matches?.('.modal__publish-article, .publish-article-modal__body')),
+            });
+          }
+          return original?.call(this, error, component, phase);
+        };
+      }
+      const observer = new MutationObserver(() => {
+        trace.formMounted ||= Boolean(document.querySelector('.publish-article-modal__body'));
+        if (trace.notice) return;
+        const notices = [...document.querySelectorAll('[role="alert"], .notice__text, .notice, .el-message')];
+        trace.notice = notices.some(element => element.getClientRects().length && /安全口令|密钥|安全验证|验证码|实名认证/.test(element.textContent));
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      return trace;
+    });
     const accountChecks = {};
     const scriptErrors = new Set();
     page.on('pageerror', error => {
@@ -370,10 +409,12 @@ export class CreatorPublisher {
           securityNotice: /安全口令|密钥|安全验证|验证码|实名认证/.test(notices),
         };
       }).catch(() => null);
-      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls, accountChecks, scriptErrors: [...scriptErrors] }));
-      if (controls?.login || controls?.securityNotice) fail('USER_ACTION_REQUIRED', 'CSDN requires an account or security check before publication.');
+      const editor = await editorTrace.jsonValue().catch(() => null);
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase, controls, accountChecks, scriptErrors: [...scriptErrors], editor }));
+      if (controls?.login || controls?.securityNotice || editor?.notice) fail('USER_ACTION_REQUIRED', 'CSDN requires an account or security check before publication.');
       fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not show its publication form.');
     }
+    await editorTrace.dispose();
     if (await dialog.getByText(/我已阅读|同意.*协议|安全验证|验证码|实名认证/).filter({ visible: true }).count()) {
       fail('USER_ACTION_REQUIRED', 'The CSDN publication form requires an account or agreement action.');
     }
