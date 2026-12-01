@@ -415,7 +415,12 @@ export class CreatorPublisher {
       fail('PUBLISH_FORM_UNCONFIRMED', 'CSDN did not show its publication form.');
     }
     await editorTrace.dispose();
-    if (await dialog.getByText(/我已阅读|同意.*协议|安全验证|验证码|实名认证/).filter({ visible: true }).count()) {
+    // The GitCode backup row contains already-agreed policy text even when
+    // backup is off. Only actionable consent or a live account prompt blocks.
+    const consent = dialog.getByRole('checkbox', { name: /我已阅读|(?:同意|接受).*协议/ }).filter({ visible: true });
+    const accountPrompt = dialog.getByText(/(?:请先|需要|请完成).{0,16}(?:安全验证|验证码|实名认证)/).filter({ visible: true });
+    if (await consent.count() || await accountPrompt.count()) {
+      console.log(JSON.stringify({ event: 'csdn_publish_form_unconfirmed', phase: 'account-or-consent' }));
       fail('USER_ACTION_REQUIRED', 'The CSDN publication form requires an account or agreement action.');
     }
     const audience = dialog.locator('input[type="radio"][value="public"]');
