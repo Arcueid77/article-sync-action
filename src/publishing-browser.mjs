@@ -536,6 +536,13 @@ export class CreatorPublisher {
     const result = response ? await response.json().catch(() => null) : null;
     if (response?.status() === 401 || result?.code === 401) fail('AUTH_REQUIRED', 'CSDN rejected the creator session.');
     if ([403, 429].includes(response?.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'CSDN refused the publication request.');
+    if (response?.status() === 400 && [400300001, 400300011, 400300012, 400300013].includes(Number(result?.code))) {
+      console.log(JSON.stringify({
+        event: 'csdn_publication_limit', id: entry.id, providerCode: Number(result.code),
+        postedCount: /^\d{1,3}$/.test(result.postedCount ?? '') ? Number(result.postedCount) : null,
+      }));
+      fail('CSDN_DAILY_LIMIT', 'CSDN rejected the submission because the daily publication limit was reached.');
+    }
     if (!sent) {
       console.log(JSON.stringify({ event: 'csdn_publish_not_sent', rejected, formVisible: await dialog.isVisible() }));
       fail('PUBLISH_FORM_UNCONFIRMED', 'No matching public CSDN submission was sent.');

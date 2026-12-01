@@ -1,7 +1,9 @@
 import { load } from 'cheerio';
 import MarkdownIt from 'markdown-it';
+import sharp from 'sharp';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
+import { downloadImage } from './assets.mjs';
 import { bilibiliSeriesNeighbors } from './bilibili.mjs';
 import { describeHtml, displayTitle, escapeHtml, fail, renderArticle, sha256 } from './core.mjs';
 import { publicSourceUrl, sourceSettings } from './source.mjs';
@@ -189,6 +191,63 @@ export function samePilotBody(expected, actual) {
   if (canonicalMarkdown(actual.html) === canonicalMarkdown(expected.markdown)) return true;
   const a = describeHtml(markdown.render(expected.markdown)), b = describeHtml(actual.html);
   return ['text', 'headings', 'code', 'links', 'images', 'lists', 'formats'].every(key => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+}
+
+const csdnMediaHosts = [
+  'img-blog.csdnimg.cn', 'img-blog.csdn.net', 'i-blog.csdnimg.cn', 'imgconvert.csdnimg.cn', 'img-service.csdnimg.cn',
+  'csdn-img-blog.oss-cn-beijing.aliyuncs.com', 'csdn-img-blog.obs.cn-north-4.myhuaweicloud.com',
+];
+
+export async function sameCsdnMedia(expected, actual, config, fetchImpl = fetch) {
+  if (actual.title !== expected.title || typeof actual.markdown !== 'string') return false;
+  const original = load(markdown.render(expected.markdown), null, false);
+  const posted = load(markdown.render(actual.markdown), null, false);
+  const sources = original('img').toArray();
+  const destinations = posted('img').toArray();
+  if (!sources.length || sources.length !== destinations.length) return false;
+  const mirrors = [];
+  for (const [index, source] of sources.entries()) {
+    const destination = posted(destinations[index]);
+    const input = original(source);
+    if (input.attr('alt') !== destination.attr('alt') || input.attr('title') !== destination.attr('title')) return false;
+    const from = safeUrl(input.attr('src'));
+    const to = safeUrl(destination.attr('src'));
+    if (!from || !to) return false;
+    if (from.href === to.href) continue;
+    if (!config.assetHosts.includes(from.hostname) || !csdnMediaHosts.includes(to.hostname)) return false;
+    mirrors.push({ from: from.href, to: to.href });
+    destination.attr('src', input.attr('src'));
+  }
+  if (!mirrors.length) return false;
+  const expectedContent = describeHtml(original.html());
+  const postedContent = describeHtml(posted.html());
+  if (JSON.stringify(expectedContent) !== JSON.stringify(postedContent)) return false;
+
+  // The editor can move images to CSDN while saving the same article.
+  // Accept the move only when the downloaded content also matches.
+  const deadline = AbortSignal.timeout(20_000);
+  const fetchWithDeadline = (url, options) => fetchImpl(url, { ...options, signal: deadline });
+  try {
+    for (const { from, to } of mirrors) {
+      const [left, right] = await Promise.all([
+        downloadImage(from, config, fetchWithDeadline),
+        downloadImage(to, { assetHosts: csdnMediaHosts }, fetchWithDeadline),
+      ]);
+      const a = sharp(left.bytes, { limitInputPixels: 20_000_000 });
+      const aInfo = await a.metadata();
+      if (!['jpeg', 'png', 'gif', 'webp'].includes(aInfo.format)) return false;
+      if (left.bytes.equals(right.bytes)) continue;
+      const b = sharp(right.bytes, { limitInputPixels: 20_000_000 });
+      const bInfo = await b.metadata();
+      if (!['jpeg', 'png', 'gif', 'webp'].includes(bInfo.format) || (aInfo.pages ?? 1) > 1 || (bInfo.pages ?? 1) > 1 ||
+          aInfo.width !== bInfo.width || aInfo.height !== bInfo.height) return false;
+      const [aPixels, bPixels] = await Promise.all([a.ensureAlpha().raw().toBuffer(), b.ensureAlpha().raw().toBuffer()]);
+      if (!aPixels.equals(bPixels)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function confirmPublicImages(prepared, config, fetchImpl = fetch) {

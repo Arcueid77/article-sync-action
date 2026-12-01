@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { load } from 'cheerio';
+import sharp from 'sharp';
 import { actionInputs } from '../src/action.mjs';
 import { CnblogsPublisher, DevPublisher } from '../src/publishing-api.mjs';
-import { emptyPilotRegistry, payloadHash, pilotConfig, preparePilotArticle, validatePilotRegistry } from '../src/publishing-source.mjs';
+import { emptyPilotRegistry, payloadHash, pilotConfig, preparePilotArticle, sameCsdnMedia, validatePilotRegistry } from '../src/publishing-source.mjs';
 import { synchronizePilot } from '../src/publishing-sync.mjs';
 import { GitHubRegistry } from '../src/registry.mjs';
 
@@ -239,4 +240,48 @@ test('CSDN applies the checked draft even after an adjacent post acquires a CSDN
     },
   });
   assert.deepEqual(report, [{ slug: 'first', id: '42', status: 'published', publicUrl }]);
+});
+
+test('CSDN publication can change the image host only when the image and article match', async () => {
+  const config = setup('csdn');
+  const image = color => sharp({ create: { width: 2, height: 2, channels: 3, background: color } }).png().toBuffer();
+  const original = await image('red');
+  const badMirror = await image('blue');
+  const expected = { title: '同一篇', markdown: '## 标题\n\n![图片](https://blog.example/image.png)' };
+  const current = { ...expected, markdown: expected.markdown.replace('blog.example', 'img-blog.csdnimg.cn') };
+  const fetchImage = mirror => async url => new Response(url.hostname === 'blog.example' ? original : mirror, { headers: { 'content-type': 'image/png' } });
+  assert.equal(await sameCsdnMedia(expected, current, config, fetchImage(original)), true);
+  assert.equal(await sameCsdnMedia(expected, current, config, fetchImage(badMirror)), false);
+  assert.equal(await sameCsdnMedia(expected, { ...current, markdown: current.markdown + '\n\n额外正文' }, config, fetchImage(original)), false);
+});
+
+test('CSDN daily quota restores the existing draft and stops the batch', async () => {
+  const config = setup('csdn');
+  const articles = plans();
+  const registry = emptyPilotRegistry(config);
+  const saved = preparePilotArticle(articles.get('first'), config, articles, registry);
+  const entry = {
+    id: '42', stage: 'draft', sourceUrl: saved.sourceUrl, editorUrl: 'https://editor.csdn.net/md/?articleId=42',
+    sourceHash: saved.sourceHash, payloadHash: payloadHash(saved),
+  };
+  registry.articles.first = entry;
+  let attempts = 0;
+  const publisher = {
+    async assertAuthor() {},
+    async read(row) { return { id: row.id, title: saved.title, markdown: saved.markdown }; },
+    async write() {
+      attempts++;
+      throw Object.assign(new Error('Daily post limit'), { code: 'CSDN_DAILY_LIMIT' });
+    },
+  };
+  const report = [];
+  await synchronizePilot({
+    config, articles, slugs: ['first', 'second'], registry, publisher, mode: 'apply', report,
+    sourceCommit: 'e'.repeat(40), store: { async save(state) { validatePilotRegistry(state, config); } },
+  });
+  assert.equal(attempts, 1);
+  assert.equal(registry.articles.first.stage, 'draft');
+  assert.equal(registry.articles.first.pending, undefined);
+  assert.equal(registry.articles.second, undefined);
+  assert.deepEqual(report, [{ slug: 'first', status: 'failed', code: 'CSDN_DAILY_LIMIT', id: '42' }]);
 });

@@ -1,20 +1,22 @@
 import { fail } from './errors.mjs';
 import { publicSourceUrl } from './source.mjs';
-import { confirmPublicImages, editorAddress, payloadHash, preparePilotArticle, publishedAddress, samePilotBody } from './publishing-source.mjs';
+import { confirmPublicImages, editorAddress, payloadHash, preparePilotArticle, publishedAddress, sameCsdnMedia, samePilotBody } from './publishing-source.mjs';
 
-const stop = code => /^REGISTRY_|^AUTH_|^AUTHOR_|^WEBSITE_ACCESS|^INVENTORY_/.test(code ?? '');
+const stop = code => /^REGISTRY_|^AUTH_|^AUTHOR_|^WEBSITE_ACCESS|^INVENTORY_|^CSDN_DAILY_LIMIT$/.test(code ?? '');
 const pending = row => ['submitting', 'review_pending'].includes(row?.stage);
 
 async function verifyPublished(config, address, expected, current, confirmPublic) {
   if (!address) return false;
   if (await confirmPublic(address, expected)) return true;
   if (config.platform !== 'csdn') return false;
-  const bodyMatches = samePilotBody(expected, current);
   const publicId = publishedAddress(config, address)?.split('/').at(-1);
-  const creatorConfirmed = current.id === publicId && current.published && current.publicAudience && bodyMatches;
+  const publicCreatorRecord = current.id === publicId && current.published && current.publicAudience;
+  const bodyMatches = samePilotBody(expected, current) || (publicCreatorRecord && await sameCsdnMedia(expected, current, config));
+  const creatorConfirmed = publicCreatorRecord && bodyMatches;
   console.log(JSON.stringify({
     event: 'csdn_creator_readback', id: current.id, status: current.creatorStatus, state: current.creatorState,
-    publicAudience: current.publicAudience, bodyMatches, creatorConfirmed: Boolean(creatorConfirmed),
+    publicAudience: current.publicAudience, titleMatches: expected.title === current.title,
+    bodyMatches, creatorConfirmed: Boolean(creatorConfirmed),
   }));
   return Boolean(creatorConfirmed);
 }
@@ -158,9 +160,9 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
           delete registry.articles[slug];
           await store.save(registry);
         }
-        if (['PUBLISH_FORM_UNCONFIRMED', 'USER_ACTION_REQUIRED'].includes(error.code) && (previous || config.platform === 'csdn' && row.id)) {
+        if (['PUBLISH_FORM_UNCONFIRMED', 'USER_ACTION_REQUIRED', 'CSDN_DAILY_LIMIT'].includes(error.code) && (previous || config.platform === 'csdn' && row.id)) {
           // CSDN can save and bind a new draft before opening its publish form.
-          // A form failure before submission must leave the bound draft reusable.
+          // A form failure or definite rejection leaves that draft reusable.
           if (previous) registry.articles[slug] = previous;
           else {
             row.stage = 'draft';
