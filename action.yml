@@ -58,6 +58,7 @@ runs:
         ARTICLE_SYNC_ACTION_PATH: ${{ github.action_path }}
       run: npm ci --prefix "$ARTICLE_SYNC_ACTION_PATH" --ignore-scripts --no-audit --no-fund
     - name: Install CJK fonts
+      if: inputs.platform != 'csdn'
       shell: bash
       run: |
         sudo apt-get update -qq
@@ -67,7 +68,13 @@ runs:
       shell: bash
       env:
         ARTICLE_SYNC_ACTION_PATH: ${{ github.action_path }}
-      run: node "$ARTICLE_SYNC_ACTION_PATH/node_modules/playwright/cli.js" install --with-deps chromium
+        ARTICLE_SYNC_RUN_PLATFORM: ${{ inputs.platform }}
+      run: |
+        if [ "$ARTICLE_SYNC_RUN_PLATFORM" = csdn ]; then
+          timeout --kill-after=10s 180s node "$ARTICLE_SYNC_ACTION_PATH/node_modules/playwright/cli.js" install --with-deps chromium
+        else
+          node "$ARTICLE_SYNC_ACTION_PATH/node_modules/playwright/cli.js" install --with-deps chromium
+        fi
     - name: Synchronize articles
       id: sync
       shell: bash

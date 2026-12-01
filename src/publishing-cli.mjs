@@ -39,7 +39,7 @@ async function confirmPublic(config, address, expected) {
   session ??= { browser: await chromium.launch({ headless: true, timeout: 30000 }) };
   guest ??= await session.browser.newContext({ serviceWorkers: 'block', locale: 'zh-CN' });
   const page = await guest.newPage();
-  try {
+  const inspect = async () => {
     const response = await page.goto(address, { waitUntil: 'domcontentloaded', timeout: 26000 }).catch(() => null);
     if (!response?.ok()) return unavailable('http', { status: response?.status() ?? null });
     const url = new URL(page.url());
@@ -83,6 +83,12 @@ async function confirmPublic(config, address, expected) {
       return unavailable('payload', { status: response.status(), titleMatches: publicTitle === expected.title, imagesOk, images: html('img').length });
     }
     return true;
+  };
+  try {
+    return await withTimeout(inspect(), 42000, 'PUBLIC_PAGE_TIMEOUT', 'public.page.readback');
+  } catch (error) {
+    if (error.code === 'PUBLIC_PAGE_TIMEOUT') return unavailable('timeout');
+    throw error;
   } finally {
     await withTimeout(page.close(), 5000, 'BROWSER_CLOSE_FAILED', 'public.page.close');
   }
