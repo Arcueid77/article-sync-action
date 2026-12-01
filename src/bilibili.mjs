@@ -115,11 +115,14 @@ function appendBilibiliNavigation($, article, config, articles, legacyNavigation
     && (!legacyNavigation || item.slug === article.slug || config.articles[item.slug]?.published)).sort((a, b) => a.data.seriesOrder - b.data.seriesOrder);
   if (new Set(members.map(item => item.data.seriesOrder)).size !== members.length) fail('SOURCE_INVALID', 'Duplicate series order.');
   const i = members.findIndex(item => item.slug === article.slug);
-  const authored = new Set($('a[href]').toArray().map(link => $(link).attr('href')));
+  const authored = new Set($('a[href]').toArray().flatMap(link => {
+    const direction = /^(上一篇|下一篇)(?:[：:\s]|$)/u.exec($(link).text().trim())?.[1];
+    return direction ? [`${direction} ${$(link).attr('href')}`] : [];
+  }));
   const links = [[members[i - 1], '上一篇'], [members[i + 1], '下一篇']].flatMap(([item, label]) => {
     const binding = item && config.articles[item.slug];
     const url = binding?.published && binding.publicUrl;
-    if (!url || !legacyNavigation && authored.has(url)) return [];
+    if (!url || !legacyNavigation && authored.has(`${label} ${url}`)) return [];
     return [`<a href="${escapeHtml(url)}">${label}：${escapeHtml(displayTitle(item.data, config))}</a>`];
   });
   if (links.length) $.root().append(`<hr><p>${links.join('<br>')}</p>`);

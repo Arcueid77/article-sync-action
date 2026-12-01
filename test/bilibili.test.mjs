@@ -47,6 +47,21 @@ test('Bilibili rendering keeps adjacent lists separate and keeps one authored na
   assert.match(prepared.html, /<\/ul>\s*<hr>\s*<ul>/);
 });
 
+test('a body reference does not suppress the explicit next Bilibili navigation link', () => {
+  const c = config();
+  c.articles.second = { id: '42', enabled: true, published: true, publicUrl: 'https://www.bilibili.com/opus/4200' };
+  const first = article(), second = article('second');
+  second.data.seriesOrder = 1;
+  const posts = new Map([[first.slug, first], [second.slug, second]]);
+  first.body = '进度见 [0x01](/blog/second)。';
+  const prepared = renderBilibiliArticle(first, c, posts);
+  assert.equal(prepared.html.split(c.articles.second.publicUrl).length - 1, 2);
+  assert.match(prepared.html, /下一篇：/);
+  first.body = '[下一篇：第二章](/blog/second)';
+  const authored = renderBilibiliArticle(first, c, posts);
+  assert.equal(authored.html.split(c.articles.second.publicUrl).length - 1, 1);
+});
+
 test('an unpublished immediate neighbor is not replaced with a different chapter', () => {
   const c = config();
   c.articles.first = { id: '42', enabled: true, published: true, publicUrl: 'https://www.bilibili.com/opus/4200' };
