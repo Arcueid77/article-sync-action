@@ -257,7 +257,8 @@ test('CSDN converts BMP assets to PNG via the editor image uploader before publi
         '<section role="dialog" aria-label="Insert publishArticle" hidden><div class="publish-article-modal__body">' +
         '<input type="radio" value="public" checked><div class="mark_selection_title_el_tag"><span class="mark_selection_box_el_tag">tag</span></div>' +
         '<button id="submit">发布文章</button></div></section>' +
-        '<script>const pre=document.querySelector(".editor__inner"), ti=document.querySelector("input");' +
+        '<script>const pre=document.querySelector(".editor__inner"), ti=document.querySelector("input"), disp=document.querySelector(".article-bar__title-display");' +
+        'disp.onclick=()=>{disp.hidden=true;ti.hidden=false;ti.focus()};ti.onblur=()=>{disp.textContent=ti.value;ti.hidden=true;disp.hidden=false};' +
         'pre.innerText=' + JSON.stringify(savedMarkdown) + ';' +
         'const up=document.querySelector(".cfw-file-input");up.onchange=async()=>{const r=await fetch("https://imgservice.csdn.net/upload",{method:"POST"});const j=await r.json();pre.innerText+="![]("+j.data.url+")";};' +
         'if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id=' + id + '");' +

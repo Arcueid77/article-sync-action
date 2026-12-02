@@ -408,10 +408,11 @@ export class CreatorPublisher {
 
   async prepareCsdnAssets(prepared, storedCsdn) {
     if (this.config.platform !== 'csdn') return prepared;
-    if (storedCsdn && await samePilotOrCsdnMedia(this.config, prepared, storedCsdn)) {
+    const bmpAssets = (prepared.assets ?? []).filter(asset => /\.bmp$/i.test(new URL(asset.url).pathname));
+    const hasUnconvertedBmp = Boolean(storedCsdn && bmpAssets.some(asset => storedCsdn.markdown.includes(asset.url)));
+    if (storedCsdn && !hasUnconvertedBmp && await samePilotOrCsdnMedia(this.config, prepared, storedCsdn)) {
       return { ...prepared, markdown: storedCsdn.markdown };
     }
-    const bmpAssets = (prepared.assets ?? []).filter(asset => /\.bmp$/i.test(new URL(asset.url).pathname));
     if (!bmpAssets.length) return prepared;
     let updated = prepared.markdown;
     for (const asset of bmpAssets) {
