@@ -423,6 +423,9 @@ export class CreatorPublisher {
     });
     let sent;
     let rejected = false;
+    let rejectionReasons = [];
+    let notifyRejected;
+    const rejectedSignal = new Promise(resolve => { notifyRejected = () => resolve(null); });
     let submitAuthorized = false;
     await page.route(isCsdnDraftSave, route => {
       const request = route.request();
@@ -431,11 +434,37 @@ export class CreatorPublisher {
       let body;
       try { body = request.postDataJSON(); } catch { /* An unreadable request is unsafe to submit. */ }
       if (body?.pubStatus === 'draft') return route.abort('blockedbyclient');
-      if (sent || String(body?.id) !== entry.id || body.title !== prepared.title || body.pubStatus !== 'publish' ||
-          body.status !== 0 || body.readType !== 'public' || Number(body.sync_git_code ?? 0) !== 0 ||
-          typeof body.markdowncontent !== 'string' || !body.markdowncontent.trim() ||
-          /\[外链图片转存(?:中|失败)|img-home\.csdnimg\.cn\/images\/20230724024159\.png\?origin_url=/.test(body.markdowncontent)) {
+      const reasons = [];
+      if (sent) reasons.push('duplicate_submit');
+      if (!body || typeof body !== 'object') {
+        reasons.push('unreadable_body');
+      } else {
+        if (String(body.id) !== entry.id) reasons.push('id_mismatch');
+        if (body.title !== prepared.title) reasons.push('title_mismatch');
+        if (body.pubStatus !== 'publish') {
+          const kind = typeof body.pubStatus === 'string' && /^[a-z0-9_-]{1,20}$/i.test(body.pubStatus) ? body.pubStatus : typeof body.pubStatus;
+          reasons.push('pubStatus:' + kind);
+        }
+        if (body.status !== 0) {
+          const kind = typeof body.status === 'number' && Number.isSafeInteger(body.status) ? body.status : typeof body.status;
+          reasons.push('status:' + kind);
+        }
+        if (body.readType !== 'public') {
+          const kind = typeof body.readType === 'string' && /^[a-z0-9_-]{1,20}$/i.test(body.readType) ? body.readType : typeof body.readType;
+          reasons.push('readType:' + kind);
+        }
+        if (Number(body.sync_git_code ?? 0) !== 0) reasons.push('sync_git_code');
+        if (typeof body.markdowncontent !== 'string' || !body.markdowncontent.trim()) {
+          reasons.push('empty_markdown');
+        } else {
+          if (/\[外链图片转存(?:中|失败)/.test(body.markdowncontent)) reasons.push('transfer_placeholder');
+          if (/img-home\.csdnimg\.cn\/images\/20230724024159\.png\?origin_url=/.test(body.markdowncontent)) reasons.push('failed_origin_url');
+        }
+      }
+      if (reasons.length) {
         rejected = true;
+        rejectionReasons = reasons;
+        notifyRejected?.();
         return route.abort('blockedbyclient');
       }
       sent = request;
@@ -532,7 +561,7 @@ export class CreatorPublisher {
       .catch(() => null);
     submitAuthorized = true;
     await submit.click({ timeout: 8000 }).catch(() => {});
-    const response = await receipt;
+    const response = await Promise.race([receipt, rejectedSignal]);
     const result = response ? await response.json().catch(() => null) : null;
     if (response?.status() === 401 || result?.code === 401) fail('AUTH_REQUIRED', 'CSDN rejected the creator session.');
     if ([403, 429].includes(response?.status())) fail('WEBSITE_ACCESS_RESTRICTED', 'CSDN refused the publication request.');
@@ -544,7 +573,7 @@ export class CreatorPublisher {
       fail('CSDN_DAILY_LIMIT', 'CSDN rejected the submission because the daily publication limit was reached.');
     }
     if (!sent) {
-      console.log(JSON.stringify({ event: 'csdn_publish_not_sent', rejected, formVisible: await dialog.isVisible() }));
+      console.log(JSON.stringify({ event: 'csdn_publish_not_sent', rejected, rejectionReasons, formVisible: await dialog.isVisible() }));
       fail('PUBLISH_FORM_UNCONFIRMED', 'No matching public CSDN submission was sent.');
     }
     if (response?.ok() && result?.code === 200 && String(result?.data?.id) !== entry.id) {

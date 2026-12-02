@@ -140,3 +140,63 @@ for (const platform of ['csdn', 'juejin']) {
     assert.equal(submits, isCsdn ? 2 : 1);
   });
 }
+
+test('CSDN publish guard fails fast and logs sanitized rejectionReasons on placeholder images', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const author = 'fixture_author';
+  const id = '1234567';
+  const draftUrl = 'https://editor.csdn.net/md/?articleId=' + id;
+  const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle?client=fixture';
+  const config = pilotConfig({
+    version: 1, blogUrl: 'https://blog.example', stateBranch: 'dev/article-state',
+    allowPublish: true, assetHosts: ['blog.example'],
+  }, 'csdn', author);
+  await context.addCookies([{ name: 'UserName', value: author, domain: '.csdn.net', path: '/' }]);
+  const cleanMarkdown = '## 正文\n\n内容\n\n![截图][draft-image]\n\n[draft-image]: <https://blog.example/img/demo.png>';
+  let submits = 0;
+  await context.route('https://**/*', async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.href === csdnSaveUrl) {
+      submits++;
+      return route.fulfill({ json: { code: 200, data: { id } } });
+    }
+    if (url.hostname === 'bizapi.csdn.net' && url.pathname === '/blog-console-api/v3/editor/getArticle') {
+      return route.fulfill({
+        headers: { 'Access-Control-Allow-Origin': 'https://editor.csdn.net' },
+        json: { code: 200, data: { article_id: id, title: 'Fixture 原稿', markdowncontent: cleanMarkdown } },
+      });
+    }
+    if (!url.pathname.startsWith('/md/')) return route.abort();
+    return route.fulfill({
+      contentType: 'text/html; charset=UTF-8',
+      body: '<!doctype html><meta charset="utf-8"><div class="article-bar__title-display">Fixture 原稿</div>' +
+        '<input class="article-bar__title--input" value="Fixture 原稿" hidden>' +
+        '<pre class="editor__inner" contenteditable="true">' + cleanMarkdown + '</pre>' +
+        '<button class="btn-publish">发布文章</button>' +
+        '<section role="dialog" aria-label="Insert publishArticle" hidden><div class="publish-article-modal__body">' +
+        '<input type="radio" value="public" checked><div class="mark_selection_title_el_tag"><span class="mark_selection_box_el_tag">tag</span></div>' +
+        '<button id="submit">发布文章</button></div></section>' +
+        '<script>fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id=' + id + '");' +
+        'document.querySelector(".btn-publish").onclick=()=>document.querySelector("[role=dialog]").hidden=false;' +
+        'document.getElementById("submit").onclick=()=>fetch(' + JSON.stringify(csdnSaveUrl) + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:' + JSON.stringify(id) + ',title:"Fixture 原稿",markdowncontent:"![截图](https://img-home.csdnimg.cn/images/20230724024159.png?origin_url=https://blog.example/img/demo.png)",pubStatus:"publish",status:0,readType:"public"})});</script>',
+    });
+  });
+  const publisher = new CreatorPublisher(config, context);
+  const article = { slug: 'fixture', title: 'Fixture 原稿', markdown: cleanMarkdown, sourceUrl: 'https://blog.example/blog/fixture', assets: [] };
+  const logs = [];
+  const originalLog = console.log;
+  console.log = (...args) => logs.push(args.join(' '));
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      publisher.write(article, { id, editorUrl: draftUrl }, { publish: true }),
+      { code: 'PUBLISH_FORM_UNCONFIRMED' },
+    );
+  } finally { console.log = originalLog; }
+  assert.equal(submits, 0);
+  assert.ok(Date.now() - started < 15000, 'guard rejection must not wait 60s receipt timeout');
+  const event = logs.map(line => { try { return JSON.parse(line); } catch { return null; } }).find(item => item?.event === 'csdn_publish_not_sent');
+  assert.deepEqual(event?.rejectionReasons, ['failed_origin_url']);
+});
