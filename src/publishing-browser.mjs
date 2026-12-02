@@ -321,6 +321,21 @@ export class CreatorPublisher {
     const creatorState = status === '1' ? 'published' : status === '2' ? 'draft'
       : ['7', '16'].includes(status) ? 'in_review' : ['6', '9', '99'].includes(status) ? 'rejected' : 'unknown';
     const publicAudience = saved.read_type === 'public';
+    const editorDomProbe = await page.evaluate(() => ({
+      fileInputs: [...document.querySelectorAll('input[type="file"]')].map(el => ({
+        id: el.id || null, name: el.name || null, accept: el.accept || null, className: el.className || null,
+      })),
+      toolbarImageControls: [...document.querySelectorAll('button, [role="button"], .navigation-bar__button')]
+        .filter(el => /图|image|pic|upload/i.test((el.getAttribute('data-title') ?? '') + ' ' + (el.getAttribute('title') ?? '') + ' ' + (el.getAttribute('aria-label') ?? '') + ' ' + (el.textContent ?? '')))
+        .slice(0, 12)
+        .map(el => ({
+          tag: el.tagName, id: el.id || null, className: el.className || null,
+          dataTitle: el.getAttribute('data-title'), title: el.getAttribute('title'), ariaLabel: el.getAttribute('aria-label'),
+        })),
+      liveFailedOrigin: /img-home\.csdnimg\.cn\/images\/20230724024159\.png\?origin_url=/.test(document.querySelector('.editor__inner')?.innerText ?? ''),
+      liveTransferPlaceholder: /\[外链图片转存(?:中|失败)/.test(document.querySelector('.editor__inner')?.innerText ?? ''),
+    })).catch(() => null);
+    console.log(JSON.stringify({ event: 'csdn_editor_dom_probe', editorDomProbe }));
     return {
       id: entry.id, title: saved.title, markdown: saved.markdowncontent, editorUrl: address, publicUrl: entry.publicUrl,
       creatorState, creatorStatus: /^\d{1,3}$/.test(status) ? status : null,
