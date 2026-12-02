@@ -200,3 +200,80 @@ test('CSDN publish guard fails fast and logs sanitized rejectionReasons on place
   const event = logs.map(line => { try { return JSON.parse(line); } catch { return null; } }).find(item => item?.event === 'csdn_publish_not_sent');
   assert.deepEqual(event?.rejectionReasons, ['failed_origin_url']);
 });
+
+test('CSDN converts BMP assets to PNG via the editor image uploader before publishing', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const author = 'fixture_author';
+  const id = '1234568';
+  const draftUrl = 'https://editor.csdn.net/md/?articleId=' + id;
+  const csdnSaveUrl = 'https://bizapi.csdn.net/blog-console-api/v3/mdeditor/saveArticle?client=fixture';
+  const uploadedCdnUrl = 'https://i-blog.csdnimg.cn/direct/converted-screen.png';
+  const bmpUrl = 'https://blog.example/img/screen.bmp';
+  const config = pilotConfig({
+    version: 1, blogUrl: 'https://blog.example', stateBranch: 'dev/article-state',
+    allowPublish: true, assetHosts: ['blog.example'],
+  }, 'csdn', author);
+  await context.addCookies([{ name: 'UserName', value: author, domain: '.csdn.net', path: '/' }]);
+  const bmp = Buffer.alloc(70);
+  bmp.write('BM'); bmp.writeUInt32LE(54, 10); bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(2, 18); bmp.writeInt32LE(2, 22); bmp.writeUInt16LE(1, 26); bmp.writeUInt16LE(24, 28);
+  bmp[54] = 255; bmp[62 + 2] = 255;
+  const originalMarkdown = '## 正文\n\n![截图][img1]\n\n[img1]: <' + bmpUrl + '>';
+  const expectedMarkdown = originalMarkdown.replace(bmpUrl, uploadedCdnUrl);
+  let savedMarkdown = originalMarkdown;
+  let uploads = 0;
+  let publishedMarkdown = '';
+  await context.route('https://**/*', async route => {
+    const request = route.request(), url = new URL(request.url());
+    if (url.href === csdnSaveUrl) {
+      const headers = { 'Access-Control-Allow-Origin': 'https://editor.csdn.net', 'Access-Control-Allow-Headers': 'content-type' };
+      if (request.method() === 'OPTIONS') return route.fulfill({ headers, status: 204 });
+      const data = request.postDataJSON();
+      savedMarkdown = data.markdowncontent;
+      if (data.pubStatus === 'publish') publishedMarkdown = data.markdowncontent;
+      return route.fulfill({ headers, json: { code: 200, data: { id } } });
+    }
+    if (url.hostname === 'imgservice.csdn.net') {
+      uploads++;
+      return route.fulfill({ headers: { 'Access-Control-Allow-Origin': 'https://editor.csdn.net' }, json: { code: 200, data: { url: uploadedCdnUrl } } });
+    }
+    if (url.hostname === 'bizapi.csdn.net' && url.pathname === '/blog-console-api/v3/editor/getArticle') {
+      return route.fulfill({
+        headers: { 'Access-Control-Allow-Origin': 'https://editor.csdn.net' },
+        json: { code: 200, data: { article_id: id, title: 'BMP 原稿', markdowncontent: savedMarkdown } },
+      });
+    }
+    if (!url.pathname.startsWith('/md/')) return route.abort();
+    return route.fulfill({
+      contentType: 'text/html; charset=UTF-8',
+      body: '<!doctype html><meta charset="utf-8"><div class="article-bar__title-display">BMP 原稿</div>' +
+        '<input class="article-bar__title--input" value="BMP 原稿" hidden>' +
+        '<pre class="editor__inner" contenteditable="true"></pre>' +
+        '<input class="cfw-file-input" type="file" accept="image/*" hidden>' +
+        '<button data-title="图片 – Ctrl+Shift+G">图片</button>' +
+        '<button class="btn-publish">发布文章</button>' +
+        '<section role="dialog" aria-label="Insert publishArticle" hidden><div class="publish-article-modal__body">' +
+        '<input type="radio" value="public" checked><div class="mark_selection_title_el_tag"><span class="mark_selection_box_el_tag">tag</span></div>' +
+        '<button id="submit">发布文章</button></div></section>' +
+        '<script>const pre=document.querySelector(".editor__inner"), ti=document.querySelector("input");' +
+        'pre.innerText=' + JSON.stringify(savedMarkdown) + ';' +
+        'const up=document.querySelector(".cfw-file-input");up.onchange=async()=>{const r=await fetch("https://imgservice.csdn.net/upload",{method:"POST"});const j=await r.json();pre.innerText+="![]("+j.data.url+")";};' +
+        'if(location.search)fetch("https://bizapi.csdn.net/blog-console-api/v3/editor/getArticle?id=' + id + '");' +
+        'document.querySelector(".btn-publish").onclick=()=>document.querySelector("[role=dialog]").hidden=false;' +
+        'document.getElementById("submit").onclick=()=>fetch(' + JSON.stringify(csdnSaveUrl) + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:' + JSON.stringify(id) + ',title:ti.value,markdowncontent:pre.innerText,pubStatus:"publish",status:0,readType:"public"})});</script>',
+    });
+  });
+  // Note: mock global fetch for downloadImage inside this test only.
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => String(url) === bmpUrl ? new Response(bmp, { headers: { 'content-type': 'image/bmp' } }) : originalFetch(url, init);
+  try {
+    const publisher = new CreatorPublisher(config, context);
+    const article = { slug: 'bmp-post', title: 'BMP 原稿', markdown: originalMarkdown, sourceUrl: 'https://blog.example/blog/bmp-post', assets: [{ url: bmpUrl }] };
+    const receipt = await publisher.write(article, { id, editorUrl: draftUrl }, { publish: true });
+    assert.equal(uploads, 1);
+    assert.equal(publishedMarkdown, expectedMarkdown);
+    assert.equal(receipt.publicUrl, 'https://blog.csdn.net/' + author + '/article/details/' + id);
+  } finally { globalThis.fetch = originalFetch; }
+});

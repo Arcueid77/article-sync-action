@@ -25,6 +25,11 @@ export function decodeBmp(bytes) {
   return { rgba, width, height };
 }
 
+export async function bmpToPng(bytes) {
+  const decoded = decodeBmp(bytes);
+  return sharp(decoded.rgba, { raw: { width: decoded.width, height: decoded.height, channels: 4 } }).png().toBuffer();
+}
+
 export async function resolveLocalImage(sourceRoot, sourcePath, reference, config = {}) {
   const settings = sourceSettings(config);
   const pathname = decodeURIComponent(reference.split(/[?#]/)[0]);
@@ -90,8 +95,7 @@ export async function prepareAsset(asset, article, sourceRoot, config, directory
   let extension = loaded.extension;
   const isBmp = extension === '.bmp' || bytes.toString('ascii', 0, 2) === 'BM';
   if (isBmp) {
-    const decoded = decodeBmp(bytes);
-    bytes = await sharp(decoded.rgba, { raw: { width: decoded.width, height: decoded.height, channels: 4 } }).png().toBuffer();
+    bytes = await bmpToPng(bytes);
     extension = '.png';
   }
   const isSvg = extension === '.svg' || /^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(bytes.toString('utf8', 0, 1024));

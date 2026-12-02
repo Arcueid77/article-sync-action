@@ -1,6 +1,6 @@
 import { fail } from './errors.mjs';
 import { publicSourceUrl } from './source.mjs';
-import { confirmPublicImages, editorAddress, payloadHash, preparePilotArticle, publishedAddress, sameCsdnMedia, samePilotBody } from './publishing-source.mjs';
+import { confirmPublicImages, editorAddress, payloadHash, preparePilotArticle, publishedAddress, sameCsdnMedia, samePilotBody, samePilotOrCsdnMedia } from './publishing-source.mjs';
 
 const stop = code => /^REGISTRY_|^AUTH_|^AUTHOR_|^WEBSITE_ACCESS|^INVENTORY_|^CSDN_DAILY_LIMIT$/.test(code ?? '');
 const pending = row => ['submitting', 'review_pending'].includes(row?.stage);
@@ -81,7 +81,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
       }
       if (mode === 'verify' && !pending(row)) {
         const publicUrl = row.publicUrl ?? current.publicUrl;
-        const producerOk = samePilotBody(prepared, current);
+        const producerOk = await samePilotOrCsdnMedia(config, prepared, current);
         const publiclyCurrent = await verifyPublished(config, publicUrl, prepared, current, confirmPublic);
         const status = publiclyCurrent ? 'already_current' : producerOk && !publicUrl ? 'draft_current' : 'different';
         report.push({ slug, id: row.id, status, ...(publiclyCurrent && { publicUrl }) });
@@ -96,7 +96,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
           const unique = [...new Set(matches.map(item => item.publicUrl))];
           if (unique.length === 1) candidate = unique[0];
         }
-        const verified = submitted.publish ? await verifyPublished(config, candidate, submitted, current, confirmPublic) : samePilotBody(submitted, current);
+        const verified = submitted.publish ? await verifyPublished(config, candidate, submitted, current, confirmPublic) : await samePilotOrCsdnMedia(config, submitted, current);
         if (!verified || !submitted.publish && current?.published === true) {
           report.push({ slug, id: row.id, status: 'review_pending' });
           continue;
@@ -125,7 +125,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         report.push({ slug, id: row.id, status: 'already_current', publicUrl: row.publicUrl });
         continue;
       }
-      if (!publish && row?.stage === 'draft' && samePilotBody(prepared, current)) {
+      if (!publish && row?.stage === 'draft' && await samePilotOrCsdnMedia(config, prepared, current)) {
         report.push({ slug, id: row.id, status: 'draft_current' });
         continue;
       }
@@ -187,7 +187,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
 
       const actual = await publisher.read(row);
       const publicUrl = row.publicUrl ?? actual.publicUrl;
-      const verified = publish ? await verifyPublished(config, publicUrl, prepared, actual, confirmPublic) : samePilotBody(prepared, actual) && actual.published !== true;
+      const verified = publish ? await verifyPublished(config, publicUrl, prepared, actual, confirmPublic) : await samePilotOrCsdnMedia(config, prepared, actual) && actual.published !== true;
       if (!verified) {
         report.push({ slug, id: row.id, status: 'review_pending' });
         continue;

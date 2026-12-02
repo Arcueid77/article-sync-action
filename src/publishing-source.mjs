@@ -3,7 +3,7 @@ import MarkdownIt from 'markdown-it';
 import sharp from 'sharp';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
-import { downloadImage } from './assets.mjs';
+import { bmpToPng, downloadImage } from './assets.mjs';
 import { bilibiliSeriesNeighbors } from './bilibili.mjs';
 import { describeHtml, displayTitle, escapeHtml, fail, renderArticle, sha256 } from './core.mjs';
 import { publicSourceUrl, sourceSettings } from './source.mjs';
@@ -49,7 +49,7 @@ export const canonicalMarkdown = value => String(value).replace(/\r\n?/g, '\n').
 const limits = { cnblogs: 100, devto: 128, csdn: 100, juejin: 100 };
 const accountPattern = { cnblogs: /^[\w-]{1,64}$/, devto: /^[\w-]{1,64}$/, csdn: /^[\w-]{1,64}$/, juejin: /^[1-9]\d{3,30}$/ };
 
-function safeUrl(value) {
+export function safeUrl(value) {
   try {
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password && !url.port ? url : null;
@@ -193,7 +193,7 @@ export function samePilotBody(expected, actual) {
   return ['text', 'headings', 'code', 'links', 'images', 'lists', 'formats'].every(key => JSON.stringify(a[key]) === JSON.stringify(b[key]));
 }
 
-const csdnMediaHosts = [
+export const csdnMediaHosts = [
   'img-blog.csdnimg.cn', 'img-blog.csdn.net', 'i-blog.csdnimg.cn', 'imgconvert.csdnimg.cn', 'img-service.csdnimg.cn',
   'csdn-img-blog.oss-cn-beijing.aliyuncs.com', 'csdn-img-blog.obs.cn-north-4.myhuaweicloud.com',
 ];
@@ -233,10 +233,12 @@ export async function sameCsdnMedia(expected, actual, config, fetchImpl = fetch)
         downloadImage(from, config, fetchWithDeadline),
         downloadImage(to, { assetHosts: csdnMediaHosts }, fetchWithDeadline),
       ]);
-      const a = sharp(left.bytes, { limitInputPixels: 20_000_000 });
+      const isBmp = left.extension === '.bmp' || left.bytes.subarray(0, 2).toString('ascii') === 'BM';
+      const leftBytes = isBmp ? await bmpToPng(left.bytes) : left.bytes;
+      const a = sharp(leftBytes, { limitInputPixels: 20_000_000 });
       const aInfo = await a.metadata();
       if (!['jpeg', 'png', 'gif', 'webp'].includes(aInfo.format)) return false;
-      if (left.bytes.equals(right.bytes)) continue;
+      if (leftBytes.equals(right.bytes)) continue;
       const b = sharp(right.bytes, { limitInputPixels: 20_000_000 });
       const bInfo = await b.metadata();
       if (!['jpeg', 'png', 'gif', 'webp'].includes(bInfo.format) || (aInfo.pages ?? 1) > 1 || (bInfo.pages ?? 1) > 1 ||
@@ -248,6 +250,10 @@ export async function sameCsdnMedia(expected, actual, config, fetchImpl = fetch)
   } catch {
     return false;
   }
+}
+
+export async function samePilotOrCsdnMedia(config, expected, actual, fetchImpl = fetch) {
+  return samePilotBody(expected, actual) || (config.platform === 'csdn' && await sameCsdnMedia(expected, actual, config, fetchImpl));
 }
 
 export async function confirmPublicImages(prepared, config, fetchImpl = fetch) {

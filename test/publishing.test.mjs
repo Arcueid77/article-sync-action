@@ -255,6 +255,22 @@ test('CSDN publication can change the image host only when the image and article
   assert.equal(await sameCsdnMedia(expected, { ...current, markdown: current.markdown + '\n\n额外正文' }, config, fetchImage(original)), false);
 });
 
+test('CSDN media verification decodes BMP sources before comparing pixels with PNG copies', async () => {
+  const config = setup('csdn');
+  const bmp = Buffer.alloc(70);
+  bmp.write('BM'); bmp.writeUInt32LE(54, 10); bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(2, 18); bmp.writeInt32LE(2, 22); bmp.writeUInt16LE(1, 26); bmp.writeUInt16LE(24, 28);
+  bmp[54] = 255; bmp[62 + 2] = 255;
+  const { bmpToPng } = await import('../src/assets.mjs');
+  const expectedPng = await bmpToPng(bmp);
+  const wrongPng = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'green' } }).png().toBuffer();
+  const expected = { title: 'BMP 文章', markdown: '## 标题\n\n![截图][img1]\n\n[img1]: <https://blog.example/screen.bmp>' };
+  const current = { title: 'BMP 文章', markdown: '## 标题\n\n![截图][img1]\n\n[img1]: <https://i-blog.csdnimg.cn/direct/screen.png>' };
+  const fetchImage = mirror => async url => new Response(url.hostname === 'blog.example' ? bmp : mirror, { headers: { 'content-type': url.hostname === 'blog.example' ? 'image/bmp' : 'image/png' } });
+  assert.equal(await sameCsdnMedia(expected, current, config, fetchImage(expectedPng)), true);
+  assert.equal(await sameCsdnMedia(expected, current, config, fetchImage(wrongPng)), false);
+});
+
 test('CSDN daily quota restores the existing draft and stops the batch', async () => {
   const config = setup('csdn');
   const articles = plans();
