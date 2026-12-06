@@ -54,11 +54,16 @@ export async function resolveLocalImage(sourceRoot, sourcePath, reference, confi
   return { bytes: await fs.readFile(real), extension: path.extname(real).toLowerCase() };
 }
 
-export async function downloadImage(reference, config, fetchImpl = fetch) {
+export async function downloadImage(reference, config, fetchImpl = fetch, { timeoutMs = 90_000 } = {}) {
   let url = new URL(reference);
   for (let attempt = 0; attempt < 5; attempt++) {
     if (url.protocol !== 'https:' || url.username || url.password || url.port || !config.assetHosts.includes(url.hostname)) fail('ASSET_HOST_DENIED', 'Remote image host is not in the explicit asset allowlist.');
-    const response = await fetchImpl(url, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+    let response;
+    try {
+      response = await fetchImpl(url, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    } catch {
+      fail('ASSET_DOWNLOAD', 'Image download did not complete.');
+    }
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
       if (!location) fail('ASSET_DOWNLOAD', 'Image redirect has no target.');
@@ -69,10 +74,15 @@ export async function downloadImage(reference, config, fetchImpl = fetch) {
     if (Number(response.headers.get('content-length')) > MAX_BYTES) fail('ASSET_SIZE', 'Remote image exceeds the 20 MiB synchronization limit.');
     const chunks = [];
     let size = 0;
-    for await (const chunk of response.body) {
-      size += chunk.length;
-      if (size > MAX_BYTES) fail('ASSET_SIZE', 'Remote image exceeds the 20 MiB synchronization limit.');
-      chunks.push(Buffer.from(chunk));
+    try {
+      for await (const chunk of response.body) {
+        size += chunk.length;
+        if (size > MAX_BYTES) fail('ASSET_SIZE', 'Remote image exceeds the 20 MiB synchronization limit.');
+        chunks.push(Buffer.from(chunk));
+      }
+    } catch (error) {
+      if (typeof error?.code === 'string' && /^ASSET_/.test(error.code)) throw error;
+      fail('ASSET_DOWNLOAD', 'Image download stream did not complete.');
     }
     return { bytes: Buffer.concat(chunks), extension: path.extname(url.pathname).toLowerCase() };
   }

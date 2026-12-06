@@ -87,7 +87,7 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         report.push({ slug, id: row.id, status, ...(publiclyCurrent && { publicUrl }) });
         continue;
       }
-      if (pending(row)) {
+      if (pending(row) && !(mode === 'apply' && config.platform === 'csdn' && row.stage === 'submitting' && row.pending?.publish === true && current?.creatorState === 'draft')) {
         const submitted = row.pending;
         const publicUrl = row.publicUrl ?? current?.publicUrl;
         let candidate = publicUrl;
@@ -114,6 +114,10 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
         await store.save(registry);
         report.push({ slug, id: row.id, status: submitted.publish ? 'published' : 'draft_saved', ...(row.publicUrl && { publicUrl: row.publicUrl }) });
         continue;
+      }
+      if (pending(row) && mode === 'apply' && config.platform === 'csdn' && row.stage === 'submitting' && row.pending?.publish === true && current?.creatorState === 'draft') {
+        row = { ...row, stage: row.publicUrl ? 'published' : 'draft' };
+        delete row.pending;
       }
 
       const publish = mode === 'apply';
@@ -160,9 +164,11 @@ export async function synchronizePilot({ config, articles, slugs, registry, stor
           delete registry.articles[slug];
           await store.save(registry);
         }
-        if (['PUBLISH_FORM_UNCONFIRMED', 'USER_ACTION_REQUIRED', 'CSDN_DAILY_LIMIT'].includes(error.code) && (previous || config.platform === 'csdn' && row.id)) {
-          // CSDN can save and bind a new draft before opening its publish form.
-          // A form failure or definite rejection leaves that draft reusable.
+        if (['ASSET_DOWNLOAD', 'ASSET_SIZE', 'ASSET_FORMAT', 'IMAGE_UPLOAD_FAILED', 'IMAGE_UPLOAD_UI_CHANGED',
+             'EDITOR_UNCONFIRMED', 'EDITOR_ORIGIN_UNCONFIRMED', 'EDITOR_FORMAT_MISMATCH', 'EDITOR_COPY_UNCONFIRMED',
+             'EDITOR_TITLE_MISMATCH', 'PUBLISH_FORM_UNCONFIRMED', 'USER_ACTION_REQUIRED', 'CSDN_DAILY_LIMIT'].includes(error.code)
+            && (previous || config.platform === 'csdn' && row.id)) {
+          // CSDN pre-submit errors and quota limits leave the existing draft intact and reusable.
           if (previous) registry.articles[slug] = previous;
           else {
             row.stage = 'draft';

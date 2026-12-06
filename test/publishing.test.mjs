@@ -301,3 +301,45 @@ test('CSDN daily quota restores the existing draft and stops the batch', async (
   assert.equal(registry.articles.second, undefined);
   assert.deepEqual(report, [{ slug: 'first', status: 'failed', code: 'CSDN_DAILY_LIMIT', id: '42' }]);
 });
+
+test('CSDN pre-submit asset timeout restores draft and recovers submitting state when creator confirms draft', async () => {
+  const config = setup('csdn');
+  const articles = plans();
+  const registry = emptyPilotRegistry(config);
+  const saved = preparePilotArticle(articles.get('first'), config, articles, registry);
+  registry.articles.first = {
+    id: '42', stage: 'submitting', sourceUrl: saved.sourceUrl, editorUrl: 'https://editor.csdn.net/md/?articleId=42',
+    sourceHash: saved.sourceHash, payloadHash: payloadHash(saved),
+    pending: { title: saved.title, markdown: saved.markdown, series: saved.series, publish: true },
+  };
+  let failOnce = true;
+  let published = false;
+  const publisher = {
+    async assertAuthor() {},
+    async read(row) {
+      return { id: row.id, title: saved.title, markdown: saved.markdown, creatorState: published ? 'published' : 'draft', published, publicAudience: published };
+    },
+    async write() {
+      if (failOnce) {
+        failOnce = false;
+        throw Object.assign(new Error('Image download did not complete.'), { code: 'ASSET_DOWNLOAD' });
+      }
+      published = true;
+      return { id: '42', editorUrl: 'https://editor.csdn.net/md/?articleId=42', publicUrl: 'https://blog.csdn.net/author/article/details/42' };
+    },
+  };
+  const run = async () => {
+    const report = [];
+    await synchronizePilot({
+      config, articles, slugs: ['first'], registry, publisher, mode: 'apply', report,
+      sourceCommit: 'e'.repeat(40), store: { async save(state) { validatePilotRegistry(state, config); } },
+      confirmPublic: async () => published,
+    });
+    return report[0];
+  };
+  assert.deepEqual(await run(), { slug: 'first', status: 'failed', code: 'ASSET_DOWNLOAD', id: '42' });
+  assert.equal(registry.articles.first.stage, 'draft');
+  assert.equal(registry.articles.first.pending, undefined);
+  assert.deepEqual(await run(), { slug: 'first', id: '42', status: 'published', publicUrl: 'https://blog.csdn.net/author/article/details/42' });
+  assert.equal(registry.articles.first.stage, 'published');
+});
