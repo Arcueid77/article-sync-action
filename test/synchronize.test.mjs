@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyRegistry, effectiveConfig } from '../src/registry.mjs';
 import { renderArticle } from '../src/core.mjs';
+import { confirmedFingerprint } from '../src/zhihu-confirmed.mjs';
 import { synchronize } from '../src/synchronize.mjs';
 
 function fixture(source = [['new', {}]]) {
@@ -15,11 +16,11 @@ function fixture(source = [['new', {}]]) {
     runNew: async (prepared, _assets, _cache, options) => { calls.push(['publish', prepared.slug, prepared.html]); await options.onBeforeSubmit(); return { status: 'created', submitted: true, id: prepared.id }; },
     run: async prepared => { calls.push(['refresh', prepared.slug, prepared.html]); return { status: 'updated', id: prepared.id }; },
   };
-  const run = async (mode = 'apply') => {
+  const run = async (mode = 'apply', options = {}) => {
     const effective = effectiveConfig(config, registry, articles);
     const items = [...articles.values()].map(article => ({ prepared: renderArticle(article, effective, articles, { allowNew: true, allowPendingLinks: true }), assets: [] }));
     const report = { articles: [] };
-    await synchronize({ config, registry, store, articles, items, mode, editor, cache: { images: {} }, saveCache: async () => {}, output: '/unused', sourceCommit: 'source-commit', report });
+    await synchronize({ config, registry, store, articles, items, mode, editor, cache: { images: {} }, saveCache: async () => {}, output: '/unused', sourceCommit: 'source-commit', report, ...options });
     return report;
   };
   return { config, registry, articles, checkpoints, calls, store, editor, run };
@@ -140,4 +141,48 @@ test('two pending articles with the same rendered title never allocate', async (
   assert.deepEqual((await f.run()).articles.map(item => item.code), ['UNMAPPED_EXISTING_ARTICLE', 'UNMAPPED_EXISTING_ARTICLE']);
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.checkpoints, []);
+});
+
+test('legacy article hashes do not skip baseline verification; recorded receipts skip unchanged articles only', async () => {
+  const f = fixture([['old', {}], ['other', {}]]);
+  f.config.articles.old = { id: '123456789', published: true, enabled: true };
+  f.config.articles.other = { id: '987654321', published: true, enabled: true };
+  f.registry.articles.old = { id: '123456789', stage: 'published', sourceHash: 'hash-old', sourceUrl: 'https://blog.example/blog/old' };
+  const options = { changedOnly: true, trackConfirmed: true };
+  await f.run('apply', options);
+  assert.deepEqual(f.calls.map(c => c[1]), ['old', 'other']);
+  assert.ok(f.registry.confirmedSync.other); // explicit mapping without an allocation entry
+  f.calls.length = 0;
+  f.articles.get('old').body = 'Changed';
+  const report = await f.run('apply', options);
+  assert.deepEqual(report.articles.map(item => item.status), ['updated', 'skipped_unchanged']);
+  assert.deepEqual(f.calls.map(c => c[1]), ['old']);
+  f.calls.length = 0;
+  await f.run('verify');
+  assert.deepEqual(f.calls.map(c => c[1]), ['old', 'other']); // manual verify never skips
+});
+
+test('failed read-back does not confirm the new revision or leave a stale rollback receipt', async () => {
+  const f = fixture([['old', {}]]);
+  f.config.articles.old = { id: '123456789', published: true, enabled: true };
+  const options = { changedOnly: true, trackConfirmed: true };
+  await f.run('apply', options);
+  const previous = f.articles.get('old').body;
+  f.articles.get('old').body = 'Changed';
+  f.editor.run = async () => ({ status: 'failed', code: 'WRITE_OUTCOME_UNKNOWN' });
+  assert.equal((await f.run('apply', options)).articles[0].status, 'failed');
+  assert.equal(f.registry.confirmedSync.old, undefined);
+  f.articles.get('old').body = previous;
+  assert.equal((await f.run('apply', options)).articles[0].status, 'failed');
+});
+
+test('a previously confirmed article is refreshed if a new publication changes a generated link', async () => {
+  const f = fixture([['old', { series: 'series', seriesOrder: 1 }], ['next', { series: 'series', seriesOrder: 2 }]]);
+  f.config.articles.old = { id: '123456789', published: true, enabled: true, column: 'series' };
+  const effective = effectiveConfig(f.config, f.registry, f.articles);
+  const prepared = renderArticle(f.articles.get('old'), effective, f.articles, { allowNew: true, allowPendingLinks: true });
+  f.registry.confirmedSync = { old: confirmedFingerprint(prepared, []) };
+  await f.run('apply', { changedOnly: true, trackConfirmed: true });
+  const refreshed = f.calls.find(c => c[0] === 'refresh' && c[1] === 'old');
+  assert.ok(refreshed?.[2].includes(f.registry.articles.next.id));
 });

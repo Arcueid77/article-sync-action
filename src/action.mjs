@@ -20,7 +20,9 @@ export function actionInputs(env = process.env) {
   if ([sourceRoot, config].some(value => /[\r\n\0]/.test(value))) fail('ARGUMENT_INVALID', 'Invalid path.');
   const expectedSha = env.SYNC_EXPECTED_SHA || '';
   if (expectedSha && !/^[a-f0-9]{40}$/.test(expectedSha)) fail('ARGUMENT_INVALID', 'expected-sha must be a full commit SHA.');
-  return { platform, mode, article, sourceRoot, config, expectedSha };
+  const changedOnly = env.SYNC_ZHIHU_CHANGED_ONLY === 'true';
+  if (changedOnly && (platform !== 'zhihu' || mode !== 'apply')) fail('ARGUMENT_INVALID', 'Changed-only synchronization requires Zhihu apply mode.');
+  return { platform, mode, article, sourceRoot, config, expectedSha, changedOnly };
 }
 
 export function assertTrustedEvent(env, event, mode) {
@@ -68,8 +70,11 @@ export async function runAction(env = process.env) {
   const script = pilot ? './publishing-cli.mjs' : inputs.platform === 'bilibili' ? './bilibili-cli.mjs' : './cli.mjs';
   const args = [fileURLToPath(new URL(script, import.meta.url)), '--mode', inputs.mode, '--article', inputs.article, '--source-root', inputs.sourceRoot, '--config', inputs.config, '--output', output, '--cache', path.join(directory, 'images.json')];
   if (inputs.expectedSha) args.push('--expected-sha', inputs.expectedSha);
+  if (inputs.changedOnly) args.push('--changed-only');
   if (pilot) args.push('--platform', inputs.platform);
   const childEnv = { ...env };
+  delete childEnv.SYNC_INSTALL_CHROMIUM_ON_DEMAND;
+  if (inputs.changedOnly && env.GITHUB_ACTIONS === 'true') childEnv.SYNC_INSTALL_CHROMIUM_ON_DEMAND = 'true';
   delete childEnv.ZHIHU_STORAGE_STATE_FILE;
   delete childEnv.BILIBILI_STORAGE_STATE_FILE;
   if (inputs.mode === 'plan' || inputs.platform !== 'zhihu') delete childEnv.ZHIHU_STORAGE_STATE;

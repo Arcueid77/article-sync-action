@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import { createRequire } from 'node:module';
 import { load } from 'cheerio';
 import { loadArticles, renderArticle, validateConfig, writeJson, redactImageUrls, fail } from './core.mjs';
 import { prepareAsset, readImageCache, saveImageCache } from './assets.mjs';
@@ -10,6 +11,7 @@ import { launchSession, ZhihuEditor } from './browser.mjs';
 import { FileRegistry, GitHubRegistry, effectiveConfig } from './registry.mjs';
 import { closeBrowser, logStage, withTimeout } from './browser-timeout.mjs';
 import { synchronize } from './synchronize.mjs';
+import { isConfirmed, skippedUnchanged } from './zhihu-confirmed.mjs';
 import { sourceSettings } from './source.mjs';
 
 const repository = process.cwd();
@@ -18,7 +20,7 @@ const { values } = parseArgs({ options: {
   'source-root': { type: 'string', default: repository }, config: { type: 'string' },
   output: { type: 'string' }, cache: { type: 'string' }, 'state-file': { type: 'string' },
   'expected-sha': { type: 'string' }, headed: { type: 'boolean', default: false },
-  registry: { type: 'string' },
+  registry: { type: 'string' }, 'changed-only': { type: 'boolean', default: false },
 } });
 if (!['plan', 'verify', 'apply'].includes(values.mode)) fail('ARGUMENT_INVALID', 'mode must be plan, verify, or apply.');
 const work = await fs.mkdtemp(path.join(os.tmpdir(), 'zhihu-sync-'));
@@ -49,6 +51,10 @@ try {
   const store = values.mode !== 'plan' && config.newArticles && token && process.env.GITHUB_REPOSITORY
     ? new GitHubRegistry(config, { repository: process.env.GITHUB_REPOSITORY, token })
     : new FileRegistry(values.registry, config);
+  const changedOnly = values['changed-only'];
+  const trackConfirmed = values.mode === 'apply' && (store instanceof GitHubRegistry || Boolean(values.registry));
+  if (changedOnly && !trackConfirmed) fail('REGISTRY_REQUIRED', 'Changed-only apply requires persistent publication state.');
+  if (changedOnly) report.policy = 'sync_confirmed_changes_only';
   registry = await store.load();
   const effective = effectiveConfig(config, registry, articles);
   let slugs = values.article === 'all'
@@ -79,9 +85,21 @@ try {
   }
   if (values.mode === 'plan') {
     report.articles.push(...items.map(({ prepared, assets }) => ({ slug: prepared.slug, id: prepared.id, status: effective.articles[prepared.slug].published ? 'planned' : 'planned_new', images: assets.length, notices: prepared.notices })));
+  } else if (changedOnly && items.every(({ prepared, assets }) =>
+    effective.articles[prepared.slug].published && isConfirmed(registry, prepared, assets))) {
+    report.articles.push(...items.map(({ prepared }) => skippedUnchanged(prepared)));
+    console.log('No article changes since the last confirmed synchronization; Zhihu was not opened.');
   } else {
     const stateFile = values['state-file'] ?? process.env.ZHIHU_STORAGE_STATE_FILE;
     if (!stateFile && !serialized) fail('AUTH_REQUIRED', 'A dedicated Zhihu session is required.');
+    if (changedOnly && process.env.SYNC_INSTALL_CHROMIUM_ON_DEMAND === 'true') {
+      try {
+        const playwright = createRequire(import.meta.url).resolve('playwright/package.json');
+        execFileSync(process.execPath, [path.join(path.dirname(playwright), 'cli.js'), 'install', '--with-deps', 'chromium'], {
+          stdio: 'inherit', timeout: 180_000, killSignal: 'SIGKILL',
+        });
+      } catch { fail('BROWSER_INSTALL_FAILED', 'The runner could not install Chromium.'); }
+    }
     const start = performance.now();
     logStage({ phase: 'browser.launch', event: 'start' });
     session = await withTimeout(launchSession(stateFile, {
@@ -92,7 +110,7 @@ try {
     logStage({ phase: 'browser.launch', event: 'end', elapsedMs: Math.round(performance.now() - start) });
     const editor = new ZhihuEditor(session.context);
     const cache = await readImageCache(cacheFile);
-    await synchronize({ config, registry, store, articles, items, mode: values.mode, editor, cache, saveCache: () => saveImageCache(cacheFile, cache), output, sourceCommit: sourceSha, report });
+    await synchronize({ config, registry, store, articles, items, mode: values.mode, editor, cache, saveCache: () => saveImageCache(cacheFile, cache), output, sourceCommit: sourceSha, report, changedOnly, trackConfirmed });
     for (const result of report.articles) console.log(`${result.slug}: ${result.status}${result.code ? ' (' + result.code + ')' : ''}`);
     await saveImageCache(cacheFile, cache);
   }

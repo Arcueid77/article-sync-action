@@ -1,8 +1,9 @@
 import path from 'node:path';
 import { fail, renderArticle, validImageReference } from './core.mjs';
+import { confirmedFingerprint, isConfirmed, skippedUnchanged } from './zhihu-confirmed.mjs';
 import { effectiveConfig, sourceUrl } from './registry.mjs';
 
-export async function synchronize({ config, registry, store, articles, items, mode, editor, cache, saveCache, output, sourceCommit, report }) {
+export async function synchronize({ config, registry, store, articles, items, mode, editor, cache, saveCache, output, sourceCommit, report, changedOnly = false, trackConfirmed = false }) {
   const initial = effectiveConfig(config, registry, articles);
   const pending = items.filter(item => !initial.articles[item.prepared.slug].published);
   const outcomes = new Map();
@@ -28,13 +29,26 @@ export async function synchronize({ config, registry, store, articles, items, mo
     for (const asset of assets) if (validImageReference(cache.references?.[asset.hash])) images[asset.hash] = cache.references[asset.hash];
     if (JSON.stringify(images) !== JSON.stringify(entry.images ?? {})) { entry.images = images; await store.save(registry); }
   };
-  const markPublished = async prepared => {
+  const invalidate = async ({ slug }) => {
+    if (!trackConfirmed || !Object.hasOwn(registry.confirmedSync ?? {}, slug)) return;
+    // A write can succeed even if its read-back fails. Do not let a later
+    // source rollback mistake the old receipt for the current remote version.
+    delete registry.confirmedSync[slug];
+    await store.save(registry);
+  };
+  const markPublished = async (prepared, assets) => {
     const entry = registry.articles[prepared.slug];
-    if (!entry) return;
-    if (entry.stage !== 'published' || entry.sourceHash !== prepared.sourceHash) {
+    let changed = false;
+    if (entry && (entry.stage !== 'published' || entry.sourceHash !== prepared.sourceHash)) {
       Object.assign(entry, { stage: 'published', sourceHash: prepared.sourceHash, sourceCommit });
-      await store.save(registry);
+      changed = true;
     }
+    if (trackConfirmed && prepared.id && !isConfirmed(registry, prepared, assets)) {
+      registry.confirmedSync ??= {};
+      registry.confirmedSync[prepared.slug] = confirmedFingerprint(prepared, assets);
+      changed = true;
+    }
+    if (changed) await store.save(registry);
   };
   cache.references ??= {};
   for (const entry of Object.values(registry.articles)) for (const [hash, reference] of Object.entries(entry.images ?? {})) if (/^[a-f0-9]{64}$/.test(hash) && validImageReference(reference)) cache.references[hash] = reference;
@@ -71,7 +85,7 @@ export async function synchronize({ config, registry, store, articles, items, mo
       record(slug, result);
       if (result.status === 'failed') { if (stopsBatch(result.code)) return; continue; }
       if (mode === 'apply' && ['created', 'updated', 'already_current'].includes(result.status)) {
-        await markPublished(prepared); createdHtml.set(slug, prepared.html);
+        await markPublished(prepared, item.assets); createdHtml.set(slug, prepared.html);
       }
     } catch (error) {
       record(slug, { ...outcomes.get(slug), status: 'failed', code: error.code ?? 'NEW_ARTICLE_FAILED', id: registry.articles[slug]?.id, ...error.diagnostic });
@@ -87,11 +101,16 @@ export async function synchronize({ config, registry, store, articles, items, mo
     try {
       const prepared = prepare(slug);
       if (createdHtml.get(slug) === prepared.html) continue;
+      if (changedOnly && isConfirmed(registry, prepared, item.assets)) {
+        record(slug, skippedUnchanged(prepared));
+        continue;
+      }
+      await invalidate(prepared);
       const result = await editor.run(prepared, item.assets, cache, { mode, outputDirectory: path.join(output, slug), saveCache: () => persistImages(slug, item.assets) });
       const wasCreated = outcomes.get(slug)?.status === 'created';
       record(slug, wasCreated && result.status !== 'failed' ? { ...result, status: 'created', navigationRefreshed: true } : result);
       if (result.status === 'failed') { if (stopsBatch(result.code)) return; continue; }
-      if (mode === 'apply') await markPublished(prepared);
+      if (mode === 'apply' && ['updated', 'already_current'].includes(result.status)) await markPublished(prepared, item.assets);
     } catch (error) { record(slug, { ...outcomes.get(slug), status: 'failed', code: error.code ?? 'SYNC_FAILED' }); if (stopsBatch(error.code)) return; }
   }
 }

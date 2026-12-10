@@ -144,3 +144,13 @@ npm run test:browser
 后续：发布待核验状态与延迟读取、明确的平台能力接口、按平台验证公众号和 B 站适配器。欢迎贡献最小复现和脱敏格式样本。
 
 MIT License.
+
+### Optional changed-only Zhihu apply
+
+Set `zhihu-changed-only: 'true'` on an automatic Zhihu `apply` step.
+It compares each article's title, rendered body (including series navigation),
+bound Zhihu ID and image content against its last confirmed result in the
+existing state registry. Articles without a confirmed result still need the
+normal check. If all selected articles match, the action does not open Zhihu
+or install Chromium. Leave the option off for manual verification of remote
+edits or manual apply. Bilibili and other platforms are unaffected.

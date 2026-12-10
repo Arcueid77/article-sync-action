@@ -7,6 +7,10 @@ export const emptyRegistry = config => ({ version: 1, blogUrl: config.blogUrl, a
 
 export function validateRegistry(value, config) {
   if (value?.version !== 1 || value.blogUrl !== config.blogUrl || value.authorUrlToken !== config.authorUrlToken || !value.articles || Array.isArray(value.articles)) fail('REGISTRY_INVALID', 'The article registry has a different owner or schema.');
+  if (Object.hasOwn(value, 'confirmedSync') &&
+      (!value.confirmedSync || typeof value.confirmedSync !== 'object' || Array.isArray(value.confirmedSync) ||
+       Object.entries(value.confirmedSync).some(([slug, hash]) => !/^[a-z0-9][a-z0-9-]*$/.test(slug) ||
+         typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)))) fail('REGISTRY_INVALID', 'The confirmed Zhihu fingerprints are invalid.');
   const ids = new Set();
   for (const [slug, entry] of Object.entries(value.articles)) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(slug) || !['allocating', 'draft', 'publishing', 'published'].includes(entry?.stage) || entry.sourceUrl !== sourceUrl(config, slug)) fail('REGISTRY_INVALID', 'An article registry entry is invalid.');
